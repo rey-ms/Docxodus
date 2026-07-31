@@ -67,7 +67,8 @@
   <!-- Preserve types needed by the library from being trimmed -->
   <ItemGroup>
     <TrimmerRootAssembly Include="DocxodusWasm" />
-    <TrimmerRootAssembly Include="Docxodus" />
+    <!-- The core library's ASSEMBLY name, not its project name (see Docxodus.csproj AssemblyName). -->
+    <TrimmerRootAssembly Include="Mobisystems.Docxodus" />
     <TrimmerRootAssembly Include="DocumentFormat.OpenXml" />
   </ItemGroup>
 </Project>
