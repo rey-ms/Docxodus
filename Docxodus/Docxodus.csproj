@@ -5,11 +5,17 @@
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
 
+    <!-- Assembly identity. The project file name stays Docxodus (so paths, the solution and every
+         ProjectReference are untouched) while the produced assembly and NuGet package carry the
+         Mobisystems prefix. The CLR namespace stays Docxodus — assembly name and namespace are
+         independent, and every consumer's `using Docxodus;` keeps compiling. -->
+    <AssemblyName>Mobisystems.Docxodus</AssemblyName>
+
     <!-- Enable packaging for NuGet -->
     <IsPackable>true</IsPackable>
 
     <!-- NuGet Package Metadata -->
-    <PackageId>Docxodus</PackageId>
+    <PackageId>Mobisystems.Docxodus</PackageId>
     <Version>1.0.0</Version>
     <Authors>OpenXmlPowerTools Authors, JSv4</Authors>
     <Description>A structure-aware OOXML toolkit for Word documents (and XLSX/PPTX): faithful DOCX-to-HTML rendering, Word-grade comparison producing native tracked-changes redlines, an anchor-addressed editing session for programmatic and LLM-driven edits, a stable markdown projection, plus merging, splitting and template assembly. Fork of OpenXmlPowerTools upgraded to .NET 10.0.</Description>
@@ -33,7 +39,7 @@
        no ImageInfo.SaveImage) can never clobber the default-mode assembly: DocxodusWasm
        references this project with AdditionalProperties="WASM_BUILD=true", so a solution
        build compiles Docxodus twice — without distinct paths the two builds race for
-       bin/$(Configuration)/net10.0/Docxodus.dll and Docxodus.Tests intermittently links the
+       bin/$(Configuration)/net10.0/$(AssemblyName).dll and Docxodus.Tests intermittently links the
        WASM-mode one (the recurring CS1061 'ImageInfo.SaveImage' failure). -->
   <PropertyGroup Condition="'$(WASM_BUILD)' == 'true'">
     <DefineConstants>$(DefineConstants);WASM_BUILD</DefineConstants>
