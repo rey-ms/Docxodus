@@ -458,6 +458,21 @@ internal sealed record IrDiffSettings
     /// the aligner classifies it Modified rather than FormatOnly.)</para>
     /// </summary>
     public bool CompareTables { get; init; } = true;
+    /// DIFF-TIME setting (Word's Compare "Footnotes and endnotes" granularity, default on). When true (the
+    /// DEFAULT), a MATCHED note pair's blocks are aligned like any other scope, so a note-text edit surfaces
+    /// as tracked changes inside the note. When false, a matched note's TEXT is not compared: the output
+    /// keeps the LEFT definition verbatim and no revision is reported for it.
+    ///
+    /// <para><b>Why this is NOT the whole-store gate <see cref="CompareHeadersFooters"/> is.</b> A header/footer
+    /// story is referenced from <c>w:sectPr</c> and the markup renderer reconciles dangling story references;
+    /// a note reference is inline BODY content, so the body diff inserts a right-added note's
+    /// <c>w:footnoteReference</c> whatever this setting says. Gating one-sided notes too would emit a reference
+    /// with no definition — schema-invalid ("does not exist in part '/word/footnotes.xml'"). So
+    /// <see cref="IrEditScriptBuilder"/> gates only the MATCHED-pair branch: one-sided notes are still
+    /// materialized (added notes get their definition, deleted notes resolve), and a matched pair whose ids
+    /// SHIFTED still emits an ops-empty entry so the renderer can re-id its definition into the right id space.</para>
+    /// </summary>
+    public bool CompareFootnotesEndnotes { get; init; } = true;
 
     /// <summary>
     /// RENDER-TIME setting (Word-parity input-revision preservation). When true, the markup renderer

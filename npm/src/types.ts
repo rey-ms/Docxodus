@@ -571,6 +571,16 @@ export interface DocxDiffSettings {
   compareHeadersFooters?: boolean;
 
   /**
+   * Compare footnote/endnote content (default true — Word Compare's own
+   * "Footnotes and endnotes" default). Set false to skip comparison of a
+   * MATCHED note's text (the left definition rides through verbatim, no
+   * revision is reported). One-sided notes are ALWAYS materialized — a note
+   * reference is inline body content, so a right-added note still gets its
+   * definition and every reference resolves.
+   */
+  compareFootnotesEndnotes?: boolean;
+
+  /**
    * Track paragraph-and-above property changes (pPr/tcPr/trPr/tblPr/tblGrid/tblPrEx/sectPr) as native
    * Word markup. Default true. Set false to restore the pre-campaign untracked-right-apply behavior.
    * (Consolidate ignores block-format changes regardless.)

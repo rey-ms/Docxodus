@@ -880,6 +880,11 @@ class DocxDiffSettings:
     #: revisions carry hdr/ftr-scoped anchors; the edit script carries
     #: ``headerFooterOps``. False ignores header/footer scopes entirely.
     compare_headers_footers: bool = True
+    #: Compare footnote/endnote content (default True — Word Compare's own "Footnotes and
+    #: endnotes" default). False skips comparison of a MATCHED note's text (the left
+    #: definition rides through verbatim). One-sided notes are ALWAYS materialized: a note
+    #: reference is inline body content, so a right-added note still gets its definition.
+    compare_footnotes_endnotes: bool = True
     #: Track paragraph-and-above property changes (pPr/tcPr/trPr/tblPr/tblGrid/tblPrEx/sectPr) as native
     #: Word markup. Default True; False restores the untracked-right-apply behavior. Consolidate ignores
     #: block-format changes regardless.
@@ -944,6 +949,8 @@ class DocxDiffSettings:
             wire["formatComparison"] = int(self.format_comparison)
         if not self.compare_headers_footers:
             wire["compareHeadersFooters"] = False
+        if not self.compare_footnotes_endnotes:
+            wire["compareFootnotesEndnotes"] = False
         if not self.track_block_format_changes:
             wire["trackBlockFormatChanges"] = False
         if not self.compare_formatting:

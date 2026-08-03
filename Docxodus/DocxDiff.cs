@@ -904,6 +904,26 @@ public sealed class DocxDiffSettings
     /// setting governs whether table CONTENT is compared, and the two axes stay orthogonal.</para>
     /// </summary>
     public bool CompareTables { get; set; } = true;
+    /// When true (the DEFAULT — matching Word Compare's "Footnotes and endnotes" comparison setting, which is
+    /// also on by default), a footnote/endnote present on BOTH sides has its content compared: a note-text edit
+    /// is rendered as tracked changes inside the note definition and reported as a revision anchored in the
+    /// note's <c>fn</c>/<c>en</c> scope. When false, a matched note's text is NOT compared — the output keeps
+    /// the left document's definition verbatim and the edit is silently invisible.
+    ///
+    /// <para><b>What is NEVER suppressed (and why).</b> A note whose reference exists on only ONE side is still
+    /// materialized: a note ADDED on the right gets its definition, a note REMOVED on the left resolves. Unlike
+    /// a header/footer story (referenced from <c>w:sectPr</c>, which the renderer can rebind or strip), a note
+    /// reference is inline BODY content — the body diff inserts a right-added <c>w:footnoteReference</c>
+    /// regardless of this setting, so suppressing the definition would produce a dangling reference and an
+    /// invalid package. Turning this off therefore narrows the diff, never the package's integrity: every
+    /// reference in the output (and in accept/reject of it) still resolves to exactly one definition.</para>
+    ///
+    /// <para><c>Consolidate</c> honors this setting per reviewer — a reviewer's edit to a shared base note is
+    /// ignored, while a reviewer's newly added note still lands.</para>
+    ///
+    /// <para>The shared WASM/npm/python wire surface exposes this as <c>compareFootnotesEndnotes</c>.</para>
+    /// </summary>
+    public bool CompareFootnotesEndnotes { get; set; } = true;
 
     /// <summary>
     /// Track paragraph-and-above property changes (block-format-change family) as native Word markup —
@@ -1010,6 +1030,7 @@ public sealed class DocxDiffSettings
             CompareTextboxes = CompareTextboxes,
             CompareFields = CompareFields,
             CompareTables = CompareTables,
+            CompareFootnotesEndnotes = CompareFootnotesEndnotes,
             PreserveInputRevisions = PreserveInputRevisions,
             NormalizeRevisionAuthors = NormalizeRevisionAuthors,
             CompareFormatting = CompareFormatting,

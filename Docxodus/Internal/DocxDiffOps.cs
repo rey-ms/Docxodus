@@ -151,6 +151,8 @@ internal static class DocxDiffOps
             settings.CompareFields = compareFields;
         if (TryGetBool(root, "compareTables", out var compareTables))
             settings.CompareTables = compareTables;
+        if (TryGetBool(root, "compareFootnotesEndnotes", out var compareNotes))
+            settings.CompareFootnotesEndnotes = compareNotes;
         if (TryGetBool(root, "trackBlockFormatChanges", out var trackBlockFmt))
             settings.TrackBlockFormatChanges = trackBlockFmt;
         if (TryGetBool(root, "compareFormatting", out var compareFormatting))

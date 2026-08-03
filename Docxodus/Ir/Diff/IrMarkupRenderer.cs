@@ -2410,14 +2410,24 @@ internal static class IrMarkupRenderer
         // main document part (OOXML relationship ids are part-scoped).
         int clonesBefore = state.RightSourcedClones.Count;
         bool changed = false;
+
+        // Left id → definition, snapshotted BEFORE any re-id below: the left and right id spaces overlap, so a
+        // pair re-id'd in an earlier iteration would otherwise be found again as a later pair's left note.
+        var byLeftId = new Dictionary<string, XElement>();
+        foreach (var el in root.Elements(noteName))
+            if ((string?)el.Attribute(W.id) is { } id)
+                byLeftId.TryAdd(id, el);
+
         foreach (var diff in diffs)
         {
             // M2.5 Task 3: the output part is seeded from the LEFT document, so a MATCHED note is located by its
             // LEFT id (which may differ from the right/scope id under reference-order correspondence). A
             // wholly-inserted note has no LeftNoteId and is built from the right note's shell.
-            var noteEl = diff.LeftNoteId is { } lid
-                ? root.Elements(noteName).FirstOrDefault(e => (string?)e.Attribute(W.id) == lid)
+            var noteEl = diff.LeftNoteId is { } lid && byLeftId.TryGetValue(lid, out var leftEl)
+                ? leftEl
                 : null;
+            if (noteEl == null && diff.Ops.Count == 0)
+                continue;   // an ops-empty entry only ever rebinds an existing left definition
             if (noteEl == null)
             {
                 // The note is absent in the LEFT part (a wholly-inserted note). Create its wrapper by cloning
@@ -2433,20 +2443,25 @@ internal static class IrMarkupRenderer
                 root.Add(noteEl);
             }
 
-            // Render the note's block ops to a fresh block list (same dispatch as the body).
-            var noteBlocks = new List<XElement>();
-            RenderBlockOpsWordShaped(diff.Ops, state, noteBlocks);
-            if (settings is { RenderMoves: true, SimplifyMoveMarkup: true })
+            // An ops-empty entry (CompareFootnotesEndnotes off, matched note whose ids shifted) rebinds only —
+            // replacing the block children with an empty render would wipe the note.
+            if (diff.Ops.Count > 0)
+            {
+                // Render the note's block ops to a fresh block list (same dispatch as the body).
+                var noteBlocks = new List<XElement>();
+                RenderBlockOpsWordShaped(diff.Ops, state, noteBlocks);
+                if (settings is { RenderMoves: true, SimplifyMoveMarkup: true })
+                    foreach (var b in noteBlocks)
+                        SimplifyMoveMarkup(b);
+
+                // Strip engine-internal pt bookkeeping from the rendered blocks.
                 foreach (var b in noteBlocks)
-                    SimplifyMoveMarkup(b);
+                    StripUnids(b);
 
-            // Strip engine-internal pt bookkeeping from the rendered blocks.
-            foreach (var b in noteBlocks)
-                StripUnids(b);
-
-            // Replace the note's block-level children (w:p / w:tbl / w:sdt), keeping any non-block prelude.
-            noteEl.Elements().Where(e => e.Name == W.p || e.Name == W.tbl || e.Name == W.sdt).Remove();
-            noteEl.Add(noteBlocks);
+                // Replace the note's block-level children (w:p / w:tbl / w:sdt), keeping any non-block prelude.
+                noteEl.Elements().Where(e => e.Name == W.p || e.Name == W.tbl || e.Name == W.sdt).Remove();
+                noteEl.Add(noteBlocks);
+            }
 
             // Re-id a MATCHED note's definition to its RIGHT/scope id so the definition shares an id space with
             // the body's ins/equal references (which clone from the RIGHT and carry the right id). The output part

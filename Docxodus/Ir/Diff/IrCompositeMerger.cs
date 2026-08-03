@@ -35,6 +35,9 @@ internal static class IrCompositeMerger
         // MergeNoteScopes (simpler — story pairing is by scope, no id-map machinery needed).
         settings = settings with { CompareHeadersFooters = false };
 
+        // CompareFootnotesEndnotes is deliberately NOT forced off here — MergeNoteScopes below does consolidate
+        // note scopes, so the caller's granularity passes through per reviewer.
+
         // Consolidate block-format merge (sub-project B). ALL THREE slices are turned ON — the composite merges
         // reviewers' PARAGRAPH-property (w:pPr, B1), TABLE-shell (w:tcPr/trPr/tblPr/tblGrid/tblPrEx, B2) and
         // SECTION (w:sectPr, B2) format changes with per-element attribution + native markup. The UMBRELLA

@@ -381,10 +381,19 @@ internal static class IrEditScriptBuilder
             List<IrEditOp> ops;
             if (hasLeft && hasRight)
             {
-                var leftScope = leftStore.Notes[leftId!];
-                var rightScope = rightStore.Notes[rightId!];
-                var alignment = IrBlockAligner.AlignBlocks(leftScope.Blocks, rightScope.Blocks, settings);
-                ops = ProjectAlignment(leftScope.Blocks, alignment, settings);
+                if (!settings.CompareFootnotesEndnotes)
+                {
+                    // Only MATCHED notes are gated: the one-sided branches below must still run or a right-added
+                    // reference the BODY diff inserts would have no definition. See IrDiffSettings.
+                    ops = new List<IrEditOp>();
+                }
+                else
+                {
+                    var leftScope = leftStore.Notes[leftId!];
+                    var rightScope = rightStore.Notes[rightId!];
+                    var alignment = IrBlockAligner.AlignBlocks(leftScope.Blocks, rightScope.Blocks, settings);
+                    ops = ProjectAlignment(leftScope.Blocks, alignment, settings);
+                }
             }
             else if (hasRight)
             {
@@ -406,7 +415,9 @@ internal static class IrEditScriptBuilder
             // pass cannot link the equal body reference (right id) to its definition (still at the left id), and
             // accept/reject would dangle. The all-EqualBlock ops project to NO revisions (EqualBlock is a no-op in
             // IrRevisionRenderer), so the revisions surface and its counts are unchanged; only the markup renderer
-            // acts on the entry (re-id + content passthrough).
+            // acts on the entry (re-id + content passthrough). With CompareFootnotesEndnotes off the same
+            // exception applies with an EMPTY op list — the renderer then re-ids ONLY, leaving the left
+            // definition's content verbatim.
             bool hasRealChange = ops.Any(o => o.Kind is not IrEditOpKind.EqualBlock);
             bool idShifted = hasLeft && hasRight && leftId != rightId;
             if (hasRealChange || idShifted)

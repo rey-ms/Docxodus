@@ -126,7 +126,11 @@ public static class DocxDiffCompatibility
                 return bk > 0 && refs ? bk : 0;
             }),
         new(new("footnotesEndnotes", "Footnotes & endnotes", DocxDiffCoverage.Covered,
-                "Footnote/endnote + note-in-note campaigns.", "#239/#240"),
+                "Footnote/endnote + note-in-note campaigns. Word Compare's default-on 'Footnotes and "
+                + "endnotes' granularity is gated by DocxDiffSettings.CompareFootnotesEndnotes (default "
+                + "true); off suppresses a MATCHED note's text comparison only — a one-sided note is always "
+                + "materialized, since a note reference is inline body content and would otherwise dangle.",
+                "#239/#240"),
             roots => Count(roots, W + "footnoteReference", W + "endnoteReference")),
         new(new("comments", "Comments", DocxDiffCoverage.Covered,
                 "Comment fidelity campaign: fine per-word markup on edited commented paragraphs + "
