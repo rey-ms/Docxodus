@@ -15,7 +15,8 @@
     <!-- Self-contained single-file publish so the Python wheel ships zero
          system dependencies. The runtime is bundled inside the binary;
          users do not need to install .NET. Per-RID publish via
-         scripts/build-python-host.sh. -->
+         scripts/publish-local.ps1 -Target pyhost -Rid <rid>. Note this needs an
+         explicit -r: ReadyToRun without a RID fails with NETSDK1094. -->
     <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
 
