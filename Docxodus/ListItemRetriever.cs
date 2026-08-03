@@ -336,6 +336,29 @@ namespace Docxodus
             }
         }
         
+        /// <summary>
+        /// Remove every annotation this retriever stamps on the paragraphs under
+        /// <paramref name="root"/> (ListItemInfo, LevelNumbers, ContinuationInfo, and the
+        /// private ParagraphInfo/ReverseAxis), so the next RetrieveListItem call re-initializes
+        /// and recounts. A live-session numbering mutation (e.g. DocxSession.SetListStartOverride
+        /// repointing w:numPr at a different w:num) must call this: initialization is
+        /// once-per-paragraph, so the retriever would otherwise keep serving the counter vectors
+        /// computed before the mutation. The per-numId caches on the numbering part's XDocument
+        /// root stay — existing w:num definitions are never mutated by session ops (additive-only),
+        /// so those entries remain valid.
+        /// </summary>
+        public static void ClearAnnotations(XElement root)
+        {
+            foreach (var p in root.DescendantsAndSelf().Where(e => e.Name == W.p))
+            {
+                p.RemoveAnnotations<ListItemInfo>();
+                p.RemoveAnnotations<LevelNumbers>();
+                p.RemoveAnnotations<ContinuationInfo>();
+                p.RemoveAnnotations<ParagraphInfo>();
+                p.RemoveAnnotations<ReverseAxis>();
+            }
+        }
+
         public static void SetParagraphLevel(XElement paragraph, int ilvl)
         {
             var pi = paragraph.Annotation<ParagraphInfo>();
@@ -374,6 +397,15 @@ namespace Docxodus
 
         public static void InitListItemInfo(XDocument numXDoc, XDocument stylesXDoc, XElement paragraph)
         {
+            // Idempotent: a live (session) document is re-initialized whenever an edit
+            // ADDS a paragraph, and every paragraph annotated by an earlier pass must be
+            // left alone — re-annotating would stack duplicate annotations and, worse,
+            // hit SetParagraphLevel's double-set guard and throw for any list item.
+            // (First-added annotations win on read, so skipping preserves exactly the
+            // values earlier passes computed.)
+            if (paragraph.Annotation<ListItemInfo>() != null)
+                return;
+
             if (FirstRunIsEmptySectionBreak(paragraph))
             {
                 paragraph.AddAnnotation(NotAListItem);
@@ -1015,6 +1047,22 @@ namespace Docxodus
                 {
                     var listItemInfo = paragraph.Annotation<ListItemInfo>();
                     var ilvl = GetParagraphLevel(paragraph);
+
+                    // Word ties numbering to the paragraph mark. A paragraph whose pilcrow is
+                    // marked deleted (w:pPr/w:rPr/w:del, or w:moveFrom for a moved-away
+                    // paragraph) merges into its successor when the revision is accepted, so
+                    // Word renumbers the list as if the deletion were already accepted: the
+                    // deleted paragraph still DISPLAYS the value the counter holds at its
+                    // position, but does not advance any numbering state — the next live
+                    // paragraph shows the same value (the duplicate numbers Word renders in
+                    // All Markup view). Compute this paragraph's numbers normally, then
+                    // restore every piece of forward-carried state afterwards.
+                    var paraMarkDeleted = ParagraphMarkIsDeleted(paragraph);
+                    var savedPrevious = paraMarkDeleted ? previous : null;
+                    var savedStartOverrideAlreadyUsed = paraMarkDeleted ? startOverrideAlreadyUsed.ToList() : null;
+                    var savedListItemInfoInEffect = paraMarkDeleted ? listItemInfoInEffectForStartOverride[ilvl] : null;
+                    var savedContinuationByLevel = paraMarkDeleted ? (bool[])continuationByLevel.Clone() : null;
+
                     listItemInfoInEffectForStartOverride[ilvl] = listItemInfo;
                     ListItemInfo listItemInfoInEffect = null;
                     if (ilvl > 0)
@@ -1167,9 +1215,37 @@ namespace Docxodus
                     continuationByLevel[ilvl] = isContinuation;
                     paragraph.AddAnnotation(new ContinuationInfo { IsContinuation = isContinuation });
 
-                    previous = levelNumbers;
+                    if (paraMarkDeleted)
+                    {
+                        // The deleted paragraph keeps its annotations (it still renders a
+                        // number) but contributes nothing to what follows.
+                        previous = savedPrevious;
+                        startOverrideAlreadyUsed.Clear();
+                        startOverrideAlreadyUsed.AddRange(savedStartOverrideAlreadyUsed);
+                        listItemInfoInEffectForStartOverride[ilvl] = savedListItemInfoInEffect;
+                        Array.Copy(savedContinuationByLevel, continuationByLevel, continuationByLevel.Length);
+                    }
+                    else
+                    {
+                        previous = levelNumbers;
+                    }
                 }
             }
+        }
+
+        /// <summary>
+        /// True when the paragraph's mark (pilcrow) carries a tracked deletion —
+        /// <c>w:pPr/w:rPr/w:del</c> as both WmlComparer and DocxDiff emit for a fully
+        /// deleted paragraph, or <c>w:pPr/w:rPr/w:moveFrom</c> as Word emits for the
+        /// source paragraph of a move. Accepting the revision merges the paragraph into
+        /// its successor, so such a paragraph must not advance list numbering.
+        /// </summary>
+        private static bool ParagraphMarkIsDeleted(XElement paragraph)
+        {
+            return paragraph
+                .Elements(W.pPr)
+                .Elements(W.rPr)
+                .Any(rPr => rPr.Element(W.del) != null || rPr.Element(W.moveFrom) != null);
         }
 
         private static IEnumerable<XElement> PreviousParagraphsForLvlRestart(XElement paragraph, int ilvl)

@@ -1127,6 +1127,29 @@ export interface DocxodusWasmExports {
     CreateBlankDocx: () => Uint8Array;
     Project: (handle: number) => string;
     ProjectAnchor: (handle: number, anchorId: string, depth: number) => string;
+    /** Ordered top-level render units per scope container (JSON {@link RenderPlan}) —
+     *  what the editor's incremental reconciler diffs its DOM against. Optional:
+     *  absent on older WASM bundles. */
+    ListBlocks?: (handle: number) => string;
+    /** Citation-ordered footnotes/endnotes (JSON {@link NoteListEntry}[]) — the
+     *  id↔ordinal authority for renumbering rendered note chrome. Optional:
+     *  absent on older WASM bundles. */
+    ListNotes?: (handle: number, endnotes: boolean) => string;
+    /** The anchor index alone as `{"anchorIndex":{…}}` — the editor's per-op
+     *  anchor-map refresh without marshaling the whole markdown projection.
+     *  Optional: absent on older WASM bundles. */
+    ListAnchors?: (handle: number) => string;
+    /** Batch block render: `anchorIdsJson` is a JSON string array; returns a JSON
+     *  object mapping each id to its HTML element (null when unresolvable), or
+     *  `{"error": …}` on total failure — parse and check for `error`. One throwaway
+     *  doc + one converter run for the whole batch, with real sibling context and
+     *  true list-marker numbers. Optional: absent on older WASM bundles. */
+    RenderBlocksHtml?: (
+      handle: number,
+      anchorIdsJson: string,
+      cssPrefix: string,
+      fabricateClasses: boolean
+    ) => string;
     RenderBlockHtml: (
       handle: number,
       anchorId: string,
@@ -1153,12 +1176,44 @@ export interface DocxodusWasmExports {
     InsertTableColumn: (handle: number, cellAnchor: string, pos: string) => string;
     DeleteTableRow: (handle: number, cellAnchor: string) => string;
     DeleteTableColumn: (handle: number, cellAnchor: string) => string;
+    SetColumnWidths: (handle: number, cellAnchor: string, widthsJson: string) => string;
+    SetTableBorders: (handle: number, cellAnchor: string, specJson: string) => string;
+    SetCellShading: (handle: number, cellAnchor: string, fill: string, scope: string) => string;
+    SetRepeatHeaderRow: (handle: number, cellAnchor: string, repeat: boolean) => string;
     SetHeaderText: (handle: number, anchor: string, kind: string, markdown: string) => string;
     SetFooterText: (handle: number, anchor: string, kind: string, markdown: string) => string;
-    InsertPageNumberField: (handle: number, anchor: string, field: string) => string;
+    InsertPageNumberField: (handle: number, anchor: string, field: string, format: string) => string;
+    SetPageNumbering: (handle: number, anchor: string, opJson: string) => string;
+    ClearPageNumbering: (handle: number, anchor: string) => string;
     EnsureHeaderFooterVisible: (handle: number, anchor: string, kind: string) => string;
     InsertFootnote: (handle: number, anchor: string, characterOffset: number, markdown: string) => string;
     InsertEndnote: (handle: number, anchor: string, characterOffset: number, markdown: string) => string;
+    // Native Word comment authoring (issue #300). spanJson: "" = whole block, else
+    // {"start":n,"length":n}; initials/date: "" = absent (date is ISO-8601).
+    AddComment: (
+      handle: number,
+      anchor: string,
+      spanJson: string,
+      author: string,
+      initials: string,
+      date: string,
+      markdown: string,
+    ) => string;
+    AddCommentReply: (
+      handle: number,
+      parentCommentAnchor: string,
+      author: string,
+      initials: string,
+      date: string,
+      markdown: string,
+    ) => string;
+    UpdateComment: (handle: number, commentAnchor: string, markdown: string) => string;
+    SetCommentResolved: (handle: number, commentAnchor: string, resolved: boolean) => string;
+    RemoveComment: (handle: number, commentAnchor: string) => string;
+    ListComments: (handle: number) => string;
+    ListRevisions: (handle: number) => string;
+    AcceptRevision: (handle: number, revisionId: string) => string;
+    RejectRevision: (handle: number, revisionId: string) => string;
     ApplyFormat: (handle: number, anchor: string, spanJson: string, opJson: string) => string;
     ApplyFormatBySubstring: (handle: number, anchor: string, substring: string, opJson: string) => string;
     SetParagraphStyle: (handle: number, anchor: string, styleId: string) => string;
@@ -1166,6 +1221,9 @@ export interface DocxodusWasmExports {
     SetListLevel: (handle: number, anchor: string, delta: number) => string;
     RemoveListMembership: (handle: number, anchor: string) => string;
     ApplyListFormat: (handle: number, anchor: string, kind: string) => string;
+    ApplyListFormatRange: (handle: number, firstAnchor: string, lastAnchor: string, kind: string) => string;
+    SetListStartOverride: (handle: number, anchor: string, value: number) => string;
+    ClearListStartOverride: (handle: number, anchor: string) => string;
     ReplaceCellContent: (handle: number, anchor: string, md: string) => string;
     RawGetXml: (handle: number, anchor: string) => string;
     RawInsertXml: (handle: number, anchor: string, pos: string, xml: string) => string;
@@ -1222,7 +1280,14 @@ export interface DocxodusWasmExports {
     ) => string;
     Undo: (handle: number) => boolean;
     Redo: (handle: number) => boolean;
+    SetTrackedChanges: (handle: number, mode: number) => void;
+    SetRevisionAuthor: (handle: number, author: string) => void;
     Save: (handle: number) => Uint8Array;
+    /** Save KEEPING the projector's `PtOpenXml:Unid` bookkeeping. Exists for the in-browser
+     *  editor's remount, which re-renders these bytes and needs the anchors to survive the hop.
+     *  Roughly 6x the document's size and read by no renderer — never hand it to a user; a
+     *  save-to-disk wants {@link Save}. */
+    SaveWithAnchorIds: (handle: number) => Uint8Array;
   };
 }
 
@@ -1244,12 +1309,21 @@ export type EditErrorCode =
   | "invalid_position"
   | "unknown_style"
   | "invalid_list_level"
+  | "invalid_list_start_value"
+  | "invalid_page_numbering"
+  | "invalid_paragraph_format"
+  | "invalid_table_styling"
   | "malformed_xml"
   | "disallowed_namespace"
   | "incompatible_element_type"
   | "validation_failed"
   | "nothing_to_undo"
   | "nothing_to_redo"
+  | "duplicate_annotation_id"
+  | "annotation_not_found"
+  | "empty_annotation_span"
+  | "empty_comment_span"
+  | "revision_not_found"
   | "internal_error";
 
 export interface AnchorRef {
@@ -1277,6 +1351,50 @@ export interface EditResult {
   removed: AnchorRef[];
   modified: AnchorRef[];
   patch?: MarkdownPatch;
+  /** Set by the annotation ops (addAnnotation/removeAnnotation/updateAnnotation/
+   * moveAnnotation) with the affected annotation id; absent for every other op. */
+  annotationId?: string;
+}
+
+/**
+ * One native Word comment, in comments-part order — see {@link DocxSession.listComments}.
+ * `anchorId` addresses the definition (kind `cmt`) for updateComment/removeComment;
+ * `date` is the raw `w:date` attribute string; `text` is the flattened body.
+ * `parentAnchorId` and `resolved` are present when the comment has a
+ * `commentsExtended.xml` entry; their absence distinguishes a legacy/flat comment from an
+ * explicitly reopened one. The numeric `w:id` is deliberately not surfaced — comments are
+ * addressed by anchor everywhere.
+ */
+export interface CommentListEntry {
+  anchorId: string;
+  author: string;
+  initials?: string;
+  date?: string;
+  text: string;
+  parentAnchorId?: string;
+  resolved?: boolean;
+}
+
+/** Revision kind in a markup-native revision listing. A `move` entry is a linked
+ * move pair — both sides resolve together. */
+export type SessionRevisionType = "insert" | "delete" | "move" | "format";
+
+/**
+ * One tracked revision read directly off the live markup, in document order — see
+ * {@link DocxSession.listRevisions}. `id` is stable while the underlying markup exists
+ * (derived from the markup's own `w:id` attributes — resolving OTHER revisions never
+ * renames it) and is what acceptRevision/rejectRevision address. `author`/`date` are
+ * the markup's true `w:author`/`w:date`. `text` is the revision's visible text (deleted
+ * text for deletions, `¶` for a revised paragraph mark, the affected text for format
+ * changes). `anchorId` is the containing block's anchor when addressable.
+ */
+export interface RevisionListEntry {
+  id: string;
+  type: SessionRevisionType;
+  author: string;
+  date?: string;
+  text: string;
+  anchorId?: string;
 }
 
 export interface CharSpan {
@@ -1318,8 +1436,27 @@ export interface ParagraphBorderEdge {
   space?: number;
 }
 
-/** List membership for `DocxSession.applyListFormat`. */
-export type ListFormat = "none" | "bullet" | "decimal";
+/** List format for `DocxSession.applyListFormat` / `applyListFormatRange`. The plain numbered
+ * formats render `1.` / `a.` / `i.` level text; the `*Parenthesis` variants render `(1)` /
+ * `(a)` / `(i)` — same `w:numFmt`, different `w:lvlText` (the legal-drafting presets). */
+export type ListFormat =
+  | "none"
+  | "bullet"
+  | "decimal"
+  | "lowerLetter"
+  | "upperLetter"
+  | "lowerRoman"
+  | "upperRoman"
+  | "decimalParenthesis"
+  | "lowerLetterParenthesis"
+  | "upperLetterParenthesis"
+  | "lowerRomanParenthesis"
+  | "upperRomanParenthesis";
+
+/** How `ParagraphFormatOp.lineSpacing` is interpreted (`w:spacing/@w:lineRule`): under `"auto"`
+ * the value is in 240ths of a line (240 = single, 360 = 1.5×, 480 = double); under
+ * `"exact"`/`"atLeast"` it is a height in twips (20 twips = 1pt). */
+export type LineSpacingRule = "auto" | "exact" | "atLeast";
 
 /** Paragraph-level formatting for `DocxSession.setParagraphFormat`. Omit a field to leave it unchanged. */
 export interface ParagraphFormatOp {
@@ -1327,6 +1464,28 @@ export interface ParagraphFormatOp {
   alignment?: "left" | "center" | "right" | "justify";
   /** Adjust the left indent by this many twips (1440 = 1 inch); clamped at 0. */
   indentDelta?: number;
+  /** First-line indent in twips (`w:ind/@w:firstLine`; 1440 = 1 inch). Absolute, not a delta;
+   * 0 writes an explicit "none". Mutually exclusive with `hangingIndent` (Word's `w:ind` holds
+   * one or the other) — setting this removes any hanging indent, and an op carrying both is
+   * rejected with `invalid_paragraph_format`. Negatives are invalid. */
+  firstLineIndent?: number;
+  /** Hanging indent in twips (`w:ind/@w:hanging`; 1440 = 1 inch) — every line EXCEPT the first
+   * starts this far right of the paragraph's left edge. Mutually exclusive with
+   * `firstLineIndent`; setting this removes any first-line indent. Negatives are invalid. */
+  hangingIndent?: number;
+  /** Space above the paragraph in twips (`w:spacing/@w:before`; 20 twips = 1pt, so 240 = 12pt).
+   * Absolute; negatives are invalid. */
+  spacingBefore?: number;
+  /** Space below the paragraph in twips (`w:spacing/@w:after`; 20 twips = 1pt). Absolute;
+   * negatives are invalid. */
+  spacingAfter?: number;
+  /** Line spacing (`w:spacing/@w:line`). Units depend on `lineSpacingRule`: 240ths of a line
+   * under `"auto"` (the default when the rule is omitted), twips under `"exact"`/`"atLeast"`.
+   * Negatives are invalid. */
+  lineSpacing?: number;
+  /** How `lineSpacing` is interpreted. Only meaningful alongside `lineSpacing` — set without
+   * it, the op is rejected with `invalid_paragraph_format`. */
+  lineSpacingRule?: LineSpacingRule;
   /** Page-break-before: true to add, false to remove. */
   pageBreakBefore?: boolean;
   /** Top paragraph border (`w:pBdr/w:top`). Omit to leave unchanged. */
@@ -1348,6 +1507,27 @@ export type HeaderFooterKind = "default" | "first" | "even";
  * `"totalPages"` → NUMPAGES. */
 export type PageNumberField = "currentPage" | "totalPages";
 
+/**
+ * Section-level page-numbering setup for {@link DocxSession.setPageNumbering} — the `w:pgNumType`
+ * element, which is what Word's *Format Page Numbers…* dialog writes. Each field is tri-state: an
+ * omitted field leaves that attribute exactly as it is. Use
+ * {@link DocxSession.clearPageNumbering} to remove them.
+ *
+ * This governs how a **plain** PAGE field renders anywhere in the section, which is the normal way
+ * to number pages: set the section once, insert unswitched fields. It is distinct from the
+ * per-field `\*` switch {@link DocxSession.insertPageNumberField} can stamp, which overrides the
+ * section for that one field.
+ */
+export interface PageNumberingOp {
+  /** The page number this section starts at (`w:start`) — e.g. `1` to restart at a section break.
+   *  Omitted leaves it unchanged; absent means the section continues the previous one. */
+  start?: number;
+  /** This section's page-number format (`w:fmt`) — e.g. `"lowerRoman"` for `i, ii, iii` front
+   *  matter. Omitted leaves it unchanged; absent means Word's default `1, 2, 3`. `"bullet"` is
+   *  rejected — pages cannot be bulleted. */
+  format?: NumberFormat;
+}
+
 /** Options for `DocxSession.insertTable`. */
 export interface TableInsertOptions {
   /** Emit an invisible layout table (explicit "none" borders) — the S-1 multi-column blocks. */
@@ -1360,6 +1540,28 @@ export interface TableInsertOptions {
    *  whose length != the column count is rejected. Drives unequal layouts like the S-1's
    *  wide-left / narrow-right filing-header row. */
   columnWidths?: number[];
+}
+
+/** Which table edges `DocxSession.setTableBorders` targets: `"outside"` = top/left/bottom/right,
+ * `"inside"` = the inner grid lines (`w:insideH`/`w:insideV`), `"all"` = both. */
+export type TableBorderScope = "all" | "outside" | "inside";
+
+/** Shading granularity for `DocxSession.setCellShading`: the one cell the anchor sits in, or
+ * every cell of its row (header-row banding). */
+export type TableShadingScope = "cell" | "row";
+
+/** Border specification for `DocxSession.setTableBorders`. Written as explicit `w:tblBorders`
+ * edges (overriding style-inherited borders); edges outside `scope` are left untouched. */
+export interface TableBorderSpec {
+  /** Which edges to write. Default `"all"`. */
+  scope?: TableBorderScope;
+  /** Border line style (`w:val`): `"single"`, `"double"`, `"thick"`, `"dotted"`, `"dashed"`, … —
+   * or `"none"` to remove the targeted edges. Default `"single"`. */
+  style?: string;
+  /** Border weight in eighths of a point (`w:sz`). Default 4 (= 0.5pt). */
+  size?: number;
+  /** Border color as a hex RRGGBB triplet without '#', or `"auto"`. Default `"auto"`. */
+  color?: string;
 }
 
 export interface DocxSessionSettings {
@@ -1383,11 +1585,41 @@ export interface DocxSessionSettings {
    */
   smartQuotes?: boolean;
   /**
+   * When false, mutation EditResults omit the markdown patch and skip the per-op
+   * scope re-projection that builds it — the fast path for clients that re-render
+   * from HTML (the browser editor) rather than consuming markdown patches.
+   * Default true.
+   */
+  emitMarkdownPatch?: boolean;
+  /**
    * When `true` (default), the session projects the document at construction
    * time so {@link DocxSession.getDiff} can compare initial vs. current.
    * Set to `false` to skip the ~200ms upfront cost if you don't plan to diff.
    */
   captureInitialProjection?: boolean;
+}
+
+/** One top-level render unit in a {@link RenderPlan}: a body block (`p`/`h`/`li`),
+ *  one whole table (`tbl`), or one footnote/endnote definition (`fn`/`en`). */
+export interface RenderUnit {
+  id: string;
+  kind: string;
+}
+
+/** Ordered top-level render units per scope container — the authority for "what
+ *  blocks exist, in what order" that the incremental reconciler diffs against. */
+export interface RenderPlan {
+  body: RenderUnit[];
+  footnotes: RenderUnit[];
+  endnotes: RenderUnit[];
+}
+
+/** One footnote/endnote in citation order. `id` is the note's `w:id`; `ordinal`
+ *  is its 1-based citation position — which IS its displayed number. */
+export interface NoteListEntry {
+  id: string;
+  defAnchorId: string;
+  ordinal: number;
 }
 
 export interface DocxSessionProjection {
@@ -1805,6 +2037,13 @@ export interface SectionInfo {
   /** Footer references in declaration order, each with its `w:type`. Describes exactly the
    *  parts {@link SectionInfo.footerPartUris} lists, plus the kind each supplies. */
   footerRefs: HeaderFooterRef[];
+  /** The page number this section starts at (`w:pgNumType/@w:start`). Absent when the section
+   *  continues the previous section's numbering. */
+  pageNumberStart?: number;
+  /** This section's page-number format (`w:pgNumType/@w:fmt`). Absent means Word's default
+   *  `1, 2, 3` — deliberately not reported as `"decimal"`, so a UI can tell "inherits" from
+   *  "explicitly decimal" and avoid writing an attribute the document never had. */
+  pageNumberFormat?: NumberFormat;
 }
 
 /**

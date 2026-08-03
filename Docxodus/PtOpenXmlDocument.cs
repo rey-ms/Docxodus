@@ -691,30 +691,38 @@ namespace Docxodus
 
         public DocxodusDocument GetModifiedDocument()
         {
-            ((IDisposable)DocPackage)?.Dispose();
-            DocPackage = null;
+            FinalizePackage();
             return new DocxodusDocument((Document == null) ? null : Document.FileName, DocMemoryStream);
         }
 
         public WmlDocument GetModifiedWmlDocument()
         {
-            ((IDisposable)DocPackage)?.Dispose();
-            DocPackage = null;
+            FinalizePackage();
             return new WmlDocument((Document == null) ? null : Document.FileName, DocMemoryStream);
         }
 
         public SmlDocument GetModifiedSmlDocument()
         {
-            ((IDisposable)DocPackage)?.Dispose();
-            DocPackage = null;
+            FinalizePackage();
             return new SmlDocument((Document == null) ? null : Document.FileName, DocMemoryStream);
         }
 
         public PmlDocument GetModifiedPmlDocument()
         {
+            FinalizePackage();
+            return new PmlDocument((Document == null) ? null : Document.FileName, DocMemoryStream);
+        }
+
+        // Disposes the live package and applies the shared output ZIP policy (compression from
+        // issue #331 and Unix permissions from issue #302) before any GetModified*Document()
+        // copies DocMemoryStream's bytes into the returned wrapper. Safe to mutate the stream in
+        // place here: DocPackage is already gone, so nothing else in this object still depends on
+        // its physical ZIP layout.
+        private void FinalizePackage()
+        {
             ((IDisposable)DocPackage)?.Dispose();
             DocPackage = null;
-            return new PmlDocument((Document == null) ? null : Document.FileName, DocMemoryStream);
+            ZipPackageOutputNormalizer.NormalizeInPlace(DocMemoryStream);
         }
 
         public void Close()

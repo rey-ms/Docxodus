@@ -38,6 +38,48 @@ public static partial class DocxSessionBridge
     public static string Project(int handle) => DocxSessionOps.Project(handle);
 
     /// <summary>
+    /// Ordered top-level render units per scope container (body / footnotes /
+    /// endnotes), as JSON: <c>{"body":[{"id","kind"},…],"footnotes":[…],"endnotes":[…]}</c>.
+    /// A table is ONE body unit; a note definition is one notes unit. The editor's
+    /// incremental reconciler diffs its DOM against this after a structural op.
+    /// </summary>
+    [JSExport]
+    public static string ListBlocks(int handle) => DocxSessionOps.ListBlocks(handle);
+
+    /// <summary>
+    /// Citation-ordered footnotes (or endnotes) as JSON
+    /// <c>[{"id","defAnchorId","ordinal"},…]</c> — the id↔ordinal authority the
+    /// editor's reconciler walks when it renumbers rendered note chrome (marker
+    /// sup text, hrefs, list values) after a note insert/delete.
+    /// </summary>
+    [JSExport]
+    public static string ListNotes(int handle, bool endnotes) => DocxSessionOps.ListNotes(handle, endnotes);
+
+    /// <summary>
+    /// The anchor index alone as <c>{"anchorIndex":{…}}</c> — the editor's per-op
+    /// anchor-map refresh, without marshaling the whole markdown projection.
+    /// </summary>
+    [JSExport]
+    public static string ListAnchors(int handle) => DocxSessionOps.ListAnchors(handle);
+
+    /// <summary>
+    /// Batch block render: <paramref name="anchorIdsJson"/> is a JSON string array of
+    /// anchor ids; returns a JSON object mapping each id to its HTML element (null for
+    /// an id that failed to resolve). One throwaway document and one converter run for
+    /// the whole batch, with real sibling context and true list-marker numbers.
+    /// </summary>
+    [JSExport]
+    public static string RenderBlocksHtml(int handle, string anchorIdsJson, string cssPrefix, bool fabricateClasses)
+    {
+        // NOTE: success output is itself a JSON object, so the "HTML never starts with
+        // '{'" error convention of RenderBlockHtml does not apply here — callers parse
+        // and check for an "error" property (anchor-id keys always contain a colon, so
+        // they can never collide with it).
+        try { return DocxSessionOps.RenderBlocksHtml(handle, anchorIdsJson, cssPrefix, fabricateClasses); }
+        catch (System.Exception ex) { return $"{{\"error\":\"{JsonEncodedText.Encode(ex.Message ?? string.Empty)}\"}}"; }
+    }
+
+    /// <summary>
     /// Bridge for <see cref="DocxSession.ProjectAnchor"/>. <paramref name="depth"/>
     /// uses the numeric layout of <see cref="ProjectionDepth"/> (SelfOnly=0,
     /// Subtree=1, SubtreeAndFollowingSiblings=2). Returns a JSON object with
@@ -150,6 +192,32 @@ public static partial class DocxSessionBridge
     public static string DeleteTableColumn(int h, string cellAnchor) =>
         DocxSessionOps.DeleteTableColumn(h, cellAnchor);
 
+    /// <summary>Retune the column widths of the table containing <paramref name="cellAnchor"/>.
+    /// <paramref name="widthsJson"/> is a JSON array of per-column twip widths (one positive
+    /// value per column, left→right).</summary>
+    [JSExport]
+    public static string SetColumnWidths(int h, string cellAnchor, string widthsJson) =>
+        DocxSessionOps.SetColumnWidths(h, cellAnchor, widthsJson);
+
+    /// <summary>Set the table-level borders of the table containing <paramref name="cellAnchor"/>.
+    /// <paramref name="specJson"/> is a TableBorderSpec object
+    /// ({ scope?: "all"|"outside"|"inside", style?, size?, color? }); "" = thin single all round.</summary>
+    [JSExport]
+    public static string SetTableBorders(int h, string cellAnchor, string specJson) =>
+        DocxSessionOps.SetTableBorders(h, cellAnchor, specJson);
+
+    /// <summary>Shade the cell containing <paramref name="cellAnchor"/> (scope "cell") or its whole
+    /// row (scope "row"). <paramref name="fill"/> is a hex RRGGBB triplet or "auto"; "" clears.</summary>
+    [JSExport]
+    public static string SetCellShading(int h, string cellAnchor, string fill, string scope) =>
+        DocxSessionOps.SetCellShading(h, cellAnchor, fill, scope);
+
+    /// <summary>Mark/unmark the row containing <paramref name="cellAnchor"/> as a repeating
+    /// header row (w:trPr/w:tblHeader).</summary>
+    [JSExport]
+    public static string SetRepeatHeaderRow(int h, string cellAnchor, bool repeat) =>
+        DocxSessionOps.SetRepeatHeaderRow(h, cellAnchor, repeat);
+
     /// <summary>
     /// Set the section's running header story (<paramref name="anchor"/> = any body block in the
     /// section) to <paramref name="markdown"/>. <paramref name="kind"/> is "default" | "first" |
@@ -168,10 +236,30 @@ public static partial class DocxSessionBridge
 
     /// <summary>Append a page-number field to the paragraph <paramref name="anchor"/> (typically a
     /// header/footer paragraph). <paramref name="field"/> is "currentPage" (PAGE) | "totalPages"
-    /// (NUMPAGES). Returns the affected paragraph anchor in <c>modified</c>.</summary>
+    /// (NUMPAGES). <paramref name="format"/> is an ST_NumberFormat token ("lowerRoman", …) writing
+    /// the field's own <c>\*</c> switch, or "" for a plain field that follows the section's format
+    /// (see <see cref="SetPageNumbering"/>) — which is the normal choice. Returns the affected
+    /// paragraph anchor in <c>modified</c>.</summary>
     [JSExport]
-    public static string InsertPageNumberField(int h, string anchor, string field) =>
-        DocxSessionOps.InsertPageNumberField(h, anchor, DocxSessionJson.ParsePageNumberField(field));
+    public static string InsertPageNumberField(int h, string anchor, string field, string format) =>
+        DocxSessionOps.InsertPageNumberField(h, anchor,
+            DocxSessionJson.ParsePageNumberField(field),
+            DocxSessionJson.ParseNumberFormatOrNull(format));
+
+    /// <summary>
+    /// Bridge for <see cref="DocxSession.SetPageNumbering"/> — the section (<c>w:pgNumType</c>) half
+    /// of page numbering, addressed by any body block in the section. <paramref name="opJson"/> is
+    /// { start?: int, format?: ST_NumberFormat token }; omitted fields are left unchanged.
+    /// </summary>
+    [JSExport]
+    public static string SetPageNumbering(int h, string anchor, string opJson) =>
+        DocxSessionOps.SetPageNumbering(h, anchor, DocxSessionJson.ParsePageNumberingOp(opJson));
+
+    /// <summary>Remove the section's page-numbering start/format — see
+    /// <see cref="DocxSession.ClearPageNumbering"/>.</summary>
+    [JSExport]
+    public static string ClearPageNumbering(int h, string anchor) =>
+        DocxSessionOps.ClearPageNumbering(h, anchor);
 
     /// <summary>Make the <paramref name="kind"/> ("first" | "even") header/footer stories of the
     /// section owning <paramref name="anchor"/> actually render — sets <c>w:titlePg</c> /
@@ -197,6 +285,72 @@ public static partial class DocxSessionBridge
     public static string InsertEndnote(int h, string anchor, int characterOffset, string markdown) =>
         DocxSessionOps.InsertEndnote(h, anchor, characterOffset, markdown);
 
+    /// <summary>
+    /// Add a native Word comment on body paragraph <paramref name="anchor"/> (issue #300).
+    /// <paramref name="spanJson"/> is <c>""</c> for the whole block or
+    /// <c>{"start":int,"length":int}</c>; <paramref name="initials"/>/<paramref name="date"/>
+    /// are <c>""</c> when absent (date is ISO-8601 and written only when provided). Returns the
+    /// created definition anchor (kind <c>cmt</c>) plus its <c>p</c>/scope-<c>cmt</c> paragraph
+    /// anchors in <c>created</c>.
+    /// </summary>
+    [JSExport]
+    public static string AddComment(int h, string anchor, string spanJson, string author,
+        string initials, string date, string markdown) =>
+        DocxSessionOps.AddComment(h, anchor, ParseSpan(spanJson), author,
+            string.IsNullOrEmpty(initials) ? null : initials,
+            string.IsNullOrEmpty(date) ? null : date,
+            markdown);
+
+    /// <summary>Add a native reply with an adjacent reference; <c>w15:paraIdParent</c> links it
+    /// to the immediate parent so it inherits the thread root's range.</summary>
+    [JSExport]
+    public static string AddCommentReply(int h, string parentCommentAnchor, string author,
+        string initials, string date, string markdown) =>
+        DocxSessionOps.AddCommentReply(h, parentCommentAnchor, author,
+            string.IsNullOrEmpty(initials) ? null : initials,
+            string.IsNullOrEmpty(date) ? null : date,
+            markdown);
+
+    /// <summary>Replace a comment's body text, addressed by its definition anchor (kind
+    /// <c>cmt</c>); identity attributes (author/initials/date) are preserved.</summary>
+    [JSExport]
+    public static string UpdateComment(int h, string commentAnchor, string markdown) =>
+        DocxSessionOps.UpdateComment(h, commentAnchor, markdown);
+
+    /// <summary>Set <c>w15:done</c> for one comment (<c>false</c> reopens it), creating the
+    /// paraId-keyed metadata parts when the comment was previously flat.</summary>
+    [JSExport]
+    public static string SetCommentResolved(int h, string commentAnchor, bool resolved) =>
+        DocxSessionOps.SetCommentResolved(h, commentAnchor, resolved);
+
+    /// <summary>Remove a comment: definition + body marker triple + threading entries.</summary>
+    [JSExport]
+    public static string RemoveComment(int h, string commentAnchor) =>
+        DocxSessionOps.RemoveComment(h, commentAnchor);
+
+    /// <summary>The document's comments in part order:
+    /// <c>[{"anchorId","author","initials"?,"date"?,"text","parentAnchorId"?,"resolved"?}]</c>.</summary>
+    [JSExport]
+    public static string ListComments(int h) => DocxSessionOps.ListComments(h);
+
+    /// <summary>Markup-native tracked-revision listing (issue #318), document order:
+    /// <c>[{"id","type","author","date"?,"text","anchorId"?}]</c>. Ids are stable while
+    /// the markup exists and address AcceptRevision/RejectRevision; type is
+    /// <c>insert</c>/<c>delete</c>/<c>move</c>/<c>format</c>.</summary>
+    [JSExport]
+    public static string ListRevisions(int h) => DocxSessionOps.ListRevisions(h);
+
+    /// <summary>Accept ONE revision by id (an undoable session mutation); returns an
+    /// EditResult envelope.</summary>
+    [JSExport]
+    public static string AcceptRevision(int h, string revisionId) =>
+        DocxSessionOps.AcceptRevision(h, revisionId);
+
+    /// <summary>Reject ONE revision by id — the inverse of AcceptRevision.</summary>
+    [JSExport]
+    public static string RejectRevision(int h, string revisionId) =>
+        DocxSessionOps.RejectRevision(h, revisionId);
+
     [JSExport]
     public static string ApplyFormat(int h, string anchor, string spanJson, string opJson) =>
         DocxSessionOps.ApplyFormat(h, anchor, ParseSpan(spanJson), DocxSessionJson.ParseFormatOp(opJson));
@@ -217,7 +371,10 @@ public static partial class DocxSessionBridge
     /// <summary>
     /// Bridge for <see cref="DocxSession.SetParagraphFormat"/>. <paramref name="opJson"/> is
     /// { alignment?: "left"|"center"|"right"|"justify", indentDelta?: int (twips),
-    /// pageBreakBefore?: bool }; omitted fields are left unchanged.
+    /// firstLineIndent?/hangingIndent?: int (twips, mutually exclusive),
+    /// spacingBefore?/spacingAfter?: int (twips), lineSpacing?: int,
+    /// lineSpacingRule?: "auto"|"exact"|"atLeast", pageBreakBefore?: bool };
+    /// omitted fields are left unchanged.
     /// </summary>
     [JSExport]
     public static string SetParagraphFormat(int h, string anchor, string opJson) =>
@@ -234,11 +391,40 @@ public static partial class DocxSessionBridge
     /// <summary>
     /// Bridge for <see cref="DocxSession.ApplyListFormat"/>. Promotes a plain paragraph to a
     /// bullet/numbered list item (synthesizing a numbering definition if needed) or removes
-    /// list membership. <paramref name="kind"/> is "bullet" | "decimal" | "none".
+    /// list membership. <paramref name="kind"/> is "bullet" | "decimal" | "lowerLetter" |
+    /// "upperLetter" | "lowerRoman" | "upperRoman" | a "*Parenthesis" variant of the numbered
+    /// formats (e.g. "decimalParenthesis" → "(1)") | "none".
     /// </summary>
     [JSExport]
     public static string ApplyListFormat(int h, string anchor, string kind) =>
         DocxSessionOps.ApplyListFormat(h, anchor, DocxSessionJson.ParseListFormat(kind));
+
+    /// <summary>
+    /// Bridge for <see cref="DocxSession.ApplyListFormatRange"/>. Applies one list format across
+    /// the contiguous sibling run from <paramref name="firstAnchor"/> to
+    /// <paramref name="lastAnchor"/> inclusive — every member shares ONE <c>w:num</c> instance so
+    /// the numbering sequence stays intact. Same <paramref name="kind"/> tokens as
+    /// <see cref="ApplyListFormat"/>.
+    /// </summary>
+    [JSExport]
+    public static string ApplyListFormatRange(int h, string firstAnchor, string lastAnchor, string kind) =>
+        DocxSessionOps.ApplyListFormatRange(h, firstAnchor, lastAnchor, DocxSessionJson.ParseListFormat(kind));
+
+    /// <summary>
+    /// Bridge for <see cref="DocxSession.SetListStartOverride"/>. Restarts the anchored list
+    /// item's numbering at <paramref name="value"/> (Word's <em>Set Numbering Value…</em>) by
+    /// writing a <c>w:startOverride</c> on a dedicated <c>w:num</c> and repointing the anchored
+    /// item plus the following members of its sequence.
+    /// </summary>
+    [JSExport]
+    public static string SetListStartOverride(int h, string anchor, int value) =>
+        DocxSessionOps.SetListStartOverride(h, anchor, value);
+
+    /// <summary>Bridge for <see cref="DocxSession.ClearListStartOverride"/> — removes the
+    /// numbering restart from the anchored item's whole sequence.</summary>
+    [JSExport]
+    public static string ClearListStartOverride(int h, string anchor) =>
+        DocxSessionOps.ClearListStartOverride(h, anchor);
 
     [JSExport]
     public static string ReplaceCellContent(int h, string anchor, string md) =>
@@ -558,8 +744,26 @@ public static partial class DocxSessionBridge
     [JSExport]
     public static bool Redo(int h) => DocxSessionOps.Redo(h);
 
+    /// <summary>Switch how subsequent mutations are recorded (issue #304). mode is the
+    /// numeric TrackedChangeMode (0=Accept, 1=RenderInline, 2=StripDeletions).</summary>
+    [JSExport]
+    public static void SetTrackedChanges(int h, int mode) =>
+        DocxSessionOps.SetTrackedChanges(h, (TrackedChangeMode)mode);
+
+    /// <summary>Change the author stamped on subsequent tracked-change markup.
+    /// Empty string resets to the "docxodus" default (the AddComment null convention).</summary>
+    [JSExport]
+    public static void SetRevisionAuthor(int h, string author) =>
+        DocxSessionOps.SetRevisionAuthor(h, string.IsNullOrEmpty(author) ? null : author);
+
     [JSExport]
     public static byte[] Save(int h) => DocxSessionOps.Save(h);
+
+    /// <summary>Save KEEPING the projector's Unid bookkeeping — for the editor's remount, which
+    /// re-renders these bytes and needs the anchors to survive the hop. ~6x larger than the
+    /// document; never hand this to a user (see <see cref="Save"/>).</summary>
+    [JSExport]
+    public static byte[] SaveWithAnchorIds(int h) => DocxSessionOps.SaveWithAnchorIds(h);
 
     // ─── Helpers ────────────────────────────────────────────────────────
 

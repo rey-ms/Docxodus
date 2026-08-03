@@ -6,6 +6,28 @@
 
 The IR diff engine is a structure-aware DOCX comparison engine built on Docxodus' intermediate document representation (IR). It is the write-side analogue of the read-only IR pipeline that backs the markdown projection: it reads two documents into anchor-addressed IR snapshots, computes an **edit script** between them, and renders that script three ways — native tracked-changes markup, a consumer revision list, or the script itself as JSON (diff-as-data).
 
+### What it produces
+
+![A redlined venture financing agreement](../images/redline.png)
+
+The [NVCA model voting agreement](https://nvca.org/model-legal-documents/) against a reproducibly
+edited copy, compared with `DocxDiff.Compare` and rendered by `WmlToHtmlConverter` with
+`RenderTrackedChanges: true`. The [screenshot fixture](../../tools/screenshots/redline/README.md)
+uses `DocxSession` for surgical text edits and Open XML block edits for the move/delete/insert.
+Four families of change appear in one frame, all recovered structurally:
+
+| In the screenshot | Markup emitted |
+|---|---|
+| `(f)` "Qualified Key Holder" struck in red | `w:del` |
+| The "Sanctions Authority" definition underlined in green | `w:ins` |
+| Cascaded labels such as struck `(a)` followed by inserted `(b)` | `w:numPr/w:numberingChange` rendered as a deleted/inserted marker pair |
+| `Series A` for a blank, `means` for `shall mean and include` | `w:ins`/`w:del` at token granularity inside an otherwise Equal block |
+| The interpretation clause struck at the bottom in purple, re-inserted at the top | `w:moveFrom`/`w:moveTo`, paired by `w:name` and surfaced as one `MoveGroupId` |
+
+Note the paired list labels: the old letter is struck and the new letter is inserted wherever a
+structural edit shifts the automatic counter. The paragraph text remains unchanged; only its
+resolved numbering marker is redlined.
+
 It is a sibling to `WmlComparer` in the comparison family. The differences that motivate it:
 
 1. **Anchor-addressed revisions.** Every revision carries the stable block anchor(s) (`kind:scope:unid`) it derives from — the same anchor grammar as the markdown projection and `DocxSession`. A revision can be located in the projection or fed straight to a `DocxSession` mutation. `WmlComparer.WmlComparerRevision` has no anchors.

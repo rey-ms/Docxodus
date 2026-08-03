@@ -6,9 +6,12 @@ This document tracks edge cases and quirks in Open XML document processing where
 
 1. [Numbering and Lists](#numbering-and-lists)
    - [Legal Numbering with Multi-Level Format Strings](#legal-numbering-with-multi-level-format-strings)
+   - [List Numbering under Tracked Changes](#list-numbering-under-tracked-changes-deleted-paragraphs-dont-consume-numbers)
 2. [Footnotes](#footnotes)
    - [Footnote Count Discrepancy in Legal Templates](#footnote-count-discrepancy-in-legal-templates)
-3. [Contributing](#contributing)
+3. [Package Output](#package-output)
+   - [Misleading Deflate Hints Cause Compression Loss](#misleading-deflate-hints-cause-compression-loss)
+4. [Contributing](#contributing)
 
 ---
 
@@ -157,6 +160,100 @@ When a continuation pattern is detected, the converter uses level 0's properties
 
 - [ECMA-376 Part 1, Section 17.9.10 - lvlText](https://www.ecma-international.org/publications-and-standards/standards/ecma-376/)
 - [ECMA-376 Part 1, Section 17.9.9 - isLgl](https://www.ecma-international.org/publications-and-standards/standards/ecma-376/)
+
+### List Numbering under Tracked Changes (deleted paragraphs don't consume numbers)
+
+**Status:** Fixed (August 2026)
+**Discovered:** 2026-08-02 (the README's NVCA voting-agreement marquee redline)
+**Test:** `Docxodus.Tests/TrackedChangesNumberingTests.cs` (TCN001–TCN006)
+
+#### The Problem
+
+In a tracked-changes document, which paragraphs consume list numbers? A literal reading of
+the numbering spec says nothing about revisions — every `w:p` with a resolvable `w:numPr`
+is a list item. Rendering a comparer-produced redline that way numbers deleted, moved-away
+and inserted paragraphs in one continuous sequence, so every number after a deletion
+disagrees with the final document.
+
+#### Minimal XML Reproducer
+
+A numbered list `Alpha, Bravo, Charlie` where `Bravo` is fully deleted (content in
+`w:del`, pilcrow marked deleted — the shape both `WmlComparer` and `DocxDiff` emit):
+
+```xml
+<w:p><!-- Alpha: plain list item --></w:p>
+<w:p>
+  <w:pPr>
+    <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+    <w:rPr><w:del w:id="1" w:author="Reviewer" w:date="..."/></w:rPr>
+  </w:pPr>
+  <w:del w:id="2" w:author="Reviewer" w:date="...">
+    <w:r><w:delText>Bravo</w:delText></w:r>
+  </w:del>
+</w:p>
+<w:p><!-- Charlie: plain list item --></w:p>
+```
+
+#### Renderer Comparison
+
+| Renderer | Alpha | Bravo (deleted) | Charlie |
+|----------|-------|-----------------|---------|
+| Microsoft Word (All Markup) | `1.` | `2.` (struck) | `2.` |
+| LibreOffice Writer (Show Changes) | `1.` | `2.` (struck) | `2.` |
+| Docxodus before fix | `1.` | `2.` (struck) | `3.` |
+| Docxodus after fix | `1.` | `2.` (struck) | `2.` |
+
+#### Analysis
+
+Word ties numbering to the **paragraph mark**. A pilcrow marked deleted
+(`w:pPr/w:rPr/w:del`, or `w:moveFrom` on a move source) merges its paragraph into the
+successor when the revision is accepted, so the paragraph does not survive as a numbered
+item — and Word renumbers the *display* as if every change were already accepted. The
+deleted paragraph still shows the value the counter holds at its position, without
+advancing it; the next live paragraph shows the same value. That is the famous
+"duplicate numbers next to a struck paragraph" Word renders in All Markup view, and it
+is why a lawyer reading a Word redline sees final-document numbering. Inserted pilcrows
+(`w:ins`/`w:moveTo`) count normally — they are part of the final document.
+
+A second trap lives in the *styling* of the number glyph. When the paragraph **before**
+a list item carries an inserted pilcrow, that can mean two very different things:
+
+- **A split**: the ins-marked mark was inserted into *pre-existing* content (Enter
+  pressed mid-paragraph with track changes on). The FOLLOWING paragraph occupies the
+  newly created list position — its number is the "new" one.
+- **A wholly inserted paragraph** (comparer output for a new or moved-in paragraph):
+  own ins pilcrow AND all content inserted. The insertion is self-contained; rejecting
+  it leaves the following paragraph untouched, so its number must NOT be styled as an
+  insertion (or attributed to the revision's author).
+
+`FormattingAssembler`'s marker-styling heuristic treated both alike, painting the
+unchanged paragraph after every comparer-inserted paragraph as if its number were newly
+inserted.
+
+A comparison has one additional fact that an arbitrary tracked-changes document does not:
+the resolved marker on both the original and revised paragraph. `DocxDiff` now preserves a
+changed original marker in native `w:numPr/w:numberingChange[@w:original]` metadata. The HTML
+tracked-changes renderer consumes it as a deleted old marker followed by an inserted current
+marker, so a cascade such as `(a)` → `(b)` is visible instead of silently displaying only the
+final `(b)`. For a wholly deleted or moved-from list paragraph, the same metadata keeps the
+source-side marker visible rather than showing a counter value recomputed in the merged redline.
+
+#### Relevant Code
+
+- `ListItemRetriever.InitializeListItemRetrieverForStory` — the counting loop;
+  `ParagraphMarkIsDeleted` paragraphs get their `LevelNumbers` annotation (they still
+  render a struck number) but restore all forward-carried state (`previous`,
+  start-override consumption, continuation tracking).
+- `FormattingAssembler.NormalizeListItemsTransform` — the previous-paragraph-ins
+  heuristic now requires the predecessor to carry pre-existing content
+  (`IsWhollyInsertedParagraph`), and renders `w:numberingChange` as an old/new marker pair.
+- `IrMarkupRenderer.StampResolvedNumberingChange` — compares the IR reader's already-resolved
+  left/right markers and emits `w:numberingChange` when they differ.
+
+The behavior is unconditional (no setting): the default HTML render path accepts
+revisions before numbering runs, so only tracked-changes renders (and live
+tracked-changes editing sessions) can observe it, and as-if-accepted is Word's reading
+of the format.
 
 ---
 
@@ -878,11 +975,104 @@ pages, and enabling `w:titlePg` with an empty first-page footer leaves page 1 wi
 spec-correct and reproduces identically in Word and LibreOffice; the editor's header/footer bands
 show an inline note for both cases.
 
+### The render side of the same rule
+
+The flag governs **reading** too, and our paginated renderer originally got it wrong in the
+opposite direction: `RenderPaginatedHeaderFooterRegistry` gated the *first* stories on
+`w:titlePg` but emitted the *even* stories whenever a `w:type="even"` reference existed, with no
+check on `w:evenAndOddHeaders`.
+
+| Renderer | Even-page footer, reference present, `w:evenAndOddHeaders` absent |
+|----------|------------------------------------------------------------------|
+| Word | Default story |
+| LibreOffice 25.8 | Default story |
+| Docxodus (before) | **Even story** |
+| Docxodus (after) | Default story |
+
+Found by smoke-testing the NVCA model certificate of incorporation
+(`https://nvca.org/wp-content/uploads/2025/10/NVCA-Model-COI-10-1-2025.docx`), a real filing
+template that carries three `w:type="even"` footer references with the flag absent. Its leftover
+even footer reads `DRAFT` and carries no `PAGE` field, so the paginated view showed `DRAFT` — and
+therefore no page number at all — on every even page, where LibreOffice showed
+`Last Updated October 2025` and the roman-numeral page number.
+
+The fix mirrors the existing `hasTitlePage` gate with a `hasEvenAndOddHeaders` one, so both stories
+are governed by their own flag in the same place.
+
 ### Tests
 
 `Docxodus.Tests/DocxSessionTests.cs` — `DS268` (flags set for pre-existing stories, idempotent,
 lands in the section that carries the reference rather than merely the trailing `sectPr`);
-`npm/tests/editor-headerfooter.spec.ts` — the end-to-end assertion over the saved package.
+`Docxodus.Tests/PaginatedHeaderFooterGatingTests.cs` — `PHF001`/`PHF002` (even stories follow
+`w:evenAndOddHeaders`) and `PHF003` (first stories follow `w:titlePg`, pinned so the two rules
+cannot drift apart); `npm/tests/editor-headerfooter.spec.ts` — the end-to-end assertion over the
+saved package.
+
+---
+
+## Package Output
+
+### Misleading Deflate Hints Cause Compression Loss
+
+**Status:** Fixed (August 2026)<br>
+**Issue:** #331<br>
+**Test:** `Docxodus.Tests/PackageCompressionTests.cs` (PKG331–PKG334)
+
+#### The problem
+
+Word-authored OPC packages commonly set bits 1–2 of each ZIP entry's general-purpose flag to the
+"superfast" deflate hint, even when the existing compressed bytes have a high compression ratio.
+That hint is not evidence of how efficiently the current bytes were actually compressed.
+
+.NET 10's `ZipArchive` update-mode constructor maps those bits back to a compression policy for a
+future rewrite: normal → `Optimal`, maximum → `SmallestSize`, and both fast/superfast → `Fastest`.
+`System.IO.Packaging` preserves unchanged entries efficiently, but an XML part opened for writing
+inherits the source entry's policy. A normal Open XML save can therefore keep every unchanged
+binary part intact while recompressing changed XML with `Fastest`.
+
+On `HC031-Complicated-Document.docx`, a representative 25-part fixture, the pre-fix session save
+showed the characteristic disproportion:
+
+| Scope | Before save | Pre-fix output | Uncompressed change |
+|---|---:|---:|---:|
+| `word/document.xml` compressed bytes | 19,290 | 24,219 | +742 |
+| Whole package bytes | 42,336 | 51,491 | about +800 total |
+
+The package grew by 9 KB even though the actual XML grew by less than 1 KB. Recompressing the exact
+same output payloads with an explicit policy produced 37,101 bytes at `Optimal` and 36,724 bytes at
+`SmallestSize`, isolating compression selection as the cause.
+
+#### Output policy
+
+`ZipPackageOutputNormalizer` runs only after the owning `Package`/`OpenXmlPackage` has finished
+writing an output. Byte-exact clone and no-op comparison paths return the cloned package directly,
+so they neither change ZIP representation nor pay the finalization cost. For modified output, the
+normalizer builds a fresh archive in one streaming pass and:
+
+1. copies every entry payload without parsing or reserializing it, preserving content types,
+   relationship parts, signature parts, macros, and all other OPC semantics;
+2. preserves entries as stored when their completed source representation got no benefit from
+   compression (the normal case for JPEG/PNG and similar media);
+3. uses `CompressionLevel.Optimal` for frequently written package markup, balancing size and save
+   latency, and `SmallestSize` for compressible binary assets such as embedded fonts;
+4. preserves entry names, order, timestamps, comments, and existing external attributes; and
+5. assigns sane Unix permissions to zero-attribute entries, subsuming the issue #302 output pass
+   so the archive is rewritten only once.
+
+This is deliberately an output-boundary policy, not a byte-header patch or reflection workaround.
+Changing ZIP flags on a live package would put its archive bookkeeping out of sync, while setting
+`OpenXmlPackage.CompressionOption` controls only newly created parts and cannot repair existing
+parts rewritten in update mode.
+
+#### Performance tradeoff
+
+Finalization performs one sequential inflate/copy/deflate pass and holds the source and destination
+archives in memory. That costs more CPU than returning the update-mode ZIP directly, but the
+latency-sensitive XML path uses `Optimal`, stored media avoids compression work, and the pass
+replaces the previous separate Unix-metadata rewrite. The cost is bounded to final output
+production; editing, projection, undo, and intermediate operations are unchanged. This policy
+favors storage and transfer efficiency for batch-produced documents without paying maximum
+compression cost on every XML save.
 
 ---
 

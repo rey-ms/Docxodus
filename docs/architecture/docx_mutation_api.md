@@ -71,9 +71,10 @@ When you pass markdown into `ReplaceText`, `InsertParagraph`, or `ReplaceCellCon
 This is symmetric by design: anything the projector can emit, the parser can accept, so an agent can read markdown out and write markdown in. Anything outside the subset is rejected with a typed error that names either the v1 op to use instead or the v2 op planned to address it. The full table of accepted and rejected syntax is in the spec — the practical shorthand:
 
 - If you can see it in the projection output, you can write it in a payload.
-- If you need a table → `InsertTable(anchor, Position, rows, cols, TableInsertOptions?)` (borderless, row-major `CellContents`, `CellAlignment`, per-column `ColumnWidths`), then edit cells with `ReplaceCellContent` or address each cell-paragraph anchor; reshape with `InsertTableRow`/`InsertTableColumn`/`DeleteTableRow`/`DeleteTableColumn` (by a cell-paragraph anchor; v1 assumes a rectangular grid, no `w:gridSpan`).
+- If you need a table → `InsertTable(anchor, Position, rows, cols, TableInsertOptions?)` (borderless, row-major `CellContents`, `CellAlignment`, per-column `ColumnWidths`), then edit cells with `ReplaceCellContent` or address each cell-paragraph anchor; reshape with `InsertTableRow`/`InsertTableColumn`/`DeleteTableRow`/`DeleteTableColumn` (by a cell-paragraph anchor; v1 assumes a rectangular grid, no `w:gridSpan`). Style it after insert (issue #315 Stage A, same cell-paragraph addressing): `SetColumnWidths(cellAnchor, widthsTwips)` retunes `w:tblGrid` + every `w:tcW` and pins fixed layout; `SetTableBorders(cellAnchor, TableBorderSpec?)` writes `w:tblPr/w:tblBorders` for the spec's scope (`All`/`Outside`/`Inside`) only, style `"none"` removing those edges; `SetCellShading(cellAnchor, fill, TableShadingScope)` writes `w:tcPr/w:shd` (`val="clear"`) on the cell or its whole row (header-row banding; null fill clears); `SetRepeatHeaderRow(cellAnchor, bool)` toggles `w:trPr/w:tblHeader` (Word honors it on a run of rows starting at row 1). Bad widths/fill/size → `InvalidTableStyling`. Cell merge (`w:gridSpan`/`w:vMerge`) is Stage B — design first, not yet implemented.
 - If you need a footnote or endnote → `InsertFootnote(anchor, offset, markdown)` / `InsertEndnote(...)`; a `[^label]` reference in a *payload* stays rejected, because a label can't name a note the payload doesn't define.
-- If you need a comment or image → those are v2 ops, currently rejected with a clear error.
+- If you need a comment → `AddComment(anchor, span?, author, markdown, initials?, date?)`; reply with `AddCommentReply(parentCmtAnchor, author, markdown, initials?, date?)`, and resolve/reopen with `SetCommentResolved(cmtAnchor, resolved)`. A `{#cmt:...}` token in a *payload* stays rejected, because inline comment tokens are projection output only (see the Comments section).
+- If you need an image → still a v2 op, currently rejected with a clear error.
 - For everything OOXML can do that markdown can't (complex tables, math, content controls, drawings) → `session.Raw.*`.
 
 We didn't pick CommonMark or GFM as the input language because the projector's subset is small and well-defined; running a full parser against that subset would import surprise (e.g., GFM tables silently splitting paragraphs, autolinks mis-classifying spans). The hand-rolled parser is ~300 LOC, has no dependencies, and gives us complete control over what gets rejected and why.
@@ -99,10 +100,19 @@ Each mutation reports which anchors it created, removed, or modified. This table
 | `SetParagraphStyle(p, style)` | — | — | `p` (kind prefix may flip) | `p` |
 | `SetListLevel(p, delta)` | — | — | `p` | enclosing list (downstream items renumber) |
 | `RemoveListMembership(p)` | — | — | `p` (kind flips `li`→`p`) | enclosing list |
+| `ApplyListFormat(p, fmt)` | — | — | `p` (kind may flip `p`↔`li`) | `p` |
+| `ApplyListFormatRange(first, last, fmt)` | — | — | every `w:p` member of the run (kinds may flip `p`↔`li`) | `first` |
+| `SetListStartOverride(li, value)` | — | — | the anchored item + every following member of its numbering instance (all repointed to a dedicated `w:num`) | the anchored item |
+| `ClearListStartOverride(li)` | — | — | every member of the item's numbering instance (all repointed together) | the anchored item |
 | `ReplaceCellContent(tc, md)` | — | descendant inline anchors (rare) | `tc` | `tc` |
 | `SetHeaderText(p, kind, md)` / `SetFooterText(...)` | the new header/footer paragraph anchors (scope `hdr{N}`/`ftr{N}`) | — (reused-part old paragraphs cease to exist; not separately reported in v1) | — | whole document |
 | `InsertPageNumberField(p, field?)` | — | — | `p` (the paragraph the field is appended to) | `p` |
 | `InsertFootnote(p, offset, md)` / `InsertEndnote(...)` | the note definition (`fn`/`en`) + its paragraphs (scope `fn`/`en`) | — | `p` (the citing paragraph) | whole document |
+| `AddComment(p, span?, author, md, …)` | the comment definition (`cmt`) + its paragraphs (kind `p`, scope `cmt`) | — | `p` (the commented paragraph) | `p` |
+| `AddCommentReply(cmt, author, md, …)` | the reply definition (`cmt`) + its paragraphs (kind `p`, scope `cmt`) | — | the parent `cmt` plus every document-side `p` hosting its reference | the first referenced host `p` (normally the sole host) |
+| `UpdateComment(cmt, md)` | the new body paragraph anchors (scope `cmt`) | the old body paragraph anchors | `cmt` | `cmt` |
+| `SetCommentResolved(cmt, resolved)` | — | — | `cmt` | `cmt` |
+| `RemoveComment(cmt)` | — | `cmt` + descendant paragraph anchors (the `DeleteBlock(cmt)` shape) | — | nearest stable ancestor |
 | `Raw.InsertXml(a, pos, xml)` | every block in the new XML | — | — | enclosing parent |
 | `Raw.ReplaceXml(a, xml)` | unids present in the new XML but not the old (typical for caller-authored XML) | unids present in the old element but not the new (when `a` itself is gone) | unids present in both (typical for the `GetXml → mutate → ReplaceXml` round trip, which preserves Unids) | enclosing parent |
 | `Undo()` / `Redo()` | (diff vs current) | (diff vs current) | (diff vs current) | `null` — caller re-projects |
@@ -112,7 +122,7 @@ Two conventions worth pinning down because they affect agent reasoning:
 - **`SplitParagraph` keeps the original Unid on the first half.** Reason: external systems (LLM context windows, search indices) bias toward the pre-split anchor position; keeping the prefix-half stable minimizes invalidation downstream.
 - **`MergeParagraphs` lets the first anchor absorb the second.** Symmetric reason: the first anchor is to the left in reading order and is more likely to be the one a caller has cached.
 
-**Tracked-change mode shifts the semantics for `ReplaceText` and `DeleteBlock`.** When `Settings.TrackedChanges = RenderInline`, deletions don't remove elements — they wrap old runs in `w:del` and new content in `w:ins`. So the affected anchor stays live and appears in `Modified` instead of `Removed`. The agent's view of the world doesn't have to change; the `EditResult` shape is unchanged.
+**Tracked-change mode shifts the semantics for `ReplaceText` and `DeleteBlock`.** When `Settings.TrackedChanges = RenderInline`, deletions don't remove elements — they wrap old runs in `w:del` and new content in `w:ins`. So the affected anchor stays live and appears in `Modified` instead of `Removed`. The agent's view of the world doesn't have to change; the `EditResult` shape is unchanged. The mode is switchable mid-session — see "Switching tracked-changes mode mid-session" below.
 
 **`ReplaceText` quietly strips a leading auto-number prefix from the payload.** When the target paragraph carries `w:numPr` (numbered heading or list item), the projector emits the resolved number inline (`## Fourth The total number…`) so a human can read what Word renders. An agent that echoes the visible heading back as its `ReplaceText` payload would otherwise see `Fourth Fourth: …` in the saved DOCX — the auto-number is still applied by Word, *and* the new run text now also starts with the prefix. The session resolves the number via the shared `Internal.ListNumberResolver` and strips a matching prefix (plus one optional separator: space, tab, or NBSP) from the payload before parsing. Idempotent — if the agent skipped the prefix, nothing is stripped. Documented in `DS091`/`DS091b`.
 
@@ -145,9 +155,46 @@ What am I editing?
 ├── Changing a paragraph's style (e.g., Normal → Heading2)?
 │       → SetParagraphStyle(anchor, styleId)
 │
+├── Paragraph layout — alignment, indents, spacing, page-break-before, borders?
+│       → SetParagraphFormat(anchor, ParagraphFormatOp{...})
+│         # All indent/spacing values are twips (1440 = 1in, 20 = 1pt). IndentDelta shifts
+│         # w:ind/@w:left relatively; FirstLineIndent/HangingIndent are absolute and share
+│         # one either/or w:ind slot (setting one evicts the other; both in one op →
+│         # InvalidParagraphFormat). SpacingBefore/SpacingAfter → w:spacing/@w:before/@w:after.
+│         # LineSpacing → w:spacing/@w:line, measured per LineSpacingRule: auto (default) =
+│         # 240ths of a line (240 single, 360 = 1.5×, 480 double), exact/atLeast = twips.
+│
 ├── Indenting/outdenting a list item or removing it from a list?
 │       → SetListLevel(anchor, +1 | -1)
 │       → RemoveListMembership(anchor)
+│
+├── Making a paragraph a real auto-numbered list item (or changing a list's format)?
+│       → ApplyListFormat(anchor, ListFormat.Bullet | Decimal | LowerLetter | UpperLetter |
+│                                  LowerRoman | UpperRoman | *Parenthesis variants | None)
+│         # Synthesizes a reusable numbering definition if needed (NumberingFactory, marker
+│         # nsid per format). Plain formats render "1."/"a."/"i." level text; the *Parenthesis
+│         # variants render "(1)"/"(a)"/"(i)" — same w:numFmt, different w:lvlText (the
+│         # legal-drafting presets). None strips inline list membership.
+│       → ApplyListFormatRange(firstAnchor, lastAnchor, format)
+│         # The same conversion across a contiguous sibling run, first..last INCLUSIVE (either
+│         # document order). One call instead of one per item; every member is guaranteed the
+│         # same shared w:num instance so the sequence numbers stay intact; each member keeps
+│         # its own w:ilvl; the whole range is ONE undo step. Non-paragraph siblings inside
+│         # the range are skipped. Anchors in different parts or different direct parents →
+│         # AnchorsNotAdjacent.
+│
+├── Restarting (or seeding) a list's numbering — Word's "Set Numbering Value…"?
+│       → SetListStartOverride(itemAnchor, value)   # "start this list at 5"
+│         # Writes w:lvlOverride/w:startOverride on a DEDICATED w:num (the item's current
+│         # instance is cloned, never mutated — it may be shared, and the numbering part is
+│         # not snapshotted) and repoints the anchored item + every FOLLOWING member of its
+│         # instance. Anchoring mid-list therefore splits the sequence exactly like Word:
+│         # earlier items keep their numbers, the tail continues from `value`. Negative
+│         # value → InvalidListStartValue. Requires a list-item ("li") anchor.
+│       → ClearListStartOverride(itemAnchor)        # back to "continue from the definition"
+│         # Repoints EVERY member of the instance (they move together, so relative
+│         # continuation is preserved) at a clone WITHOUT the override; a sequence with no
+│         # override at the item's level is a successful, undo-free no-op.
 │
 ├── Replacing the contents of a table cell?
 │       → ReplaceCellContent(tcAnchor, markdown)
@@ -387,12 +434,67 @@ Wire: `headerRefs`/`footerRefs` (npm `SectionInfo.headerRefs`/`footerRefs`, `Hea
 `docx-scalpel` `SectionInfo.header_refs`/`footer_refs`). This is exactly what the browser
 editor's band chrome uses to label its kind selector.
 
+### Page-number formatting (issue #277)
+
+Page numbering has **two independent layers**, and conflating them is the usual way to get
+it wrong.
+
+**The section** — `SetPageNumbering(bodyAnchor, PageNumberingOp)` writes `w:pgNumType`,
+which is exactly what Word's *Format Page Numbers…* dialog writes. `Start` (`w:start`) is
+the number the section begins at; `Format` (`w:fmt`) is the format its pages use. Both
+fields are tri-state — null leaves that **attribute** alone, so the start can be set
+without disturbing the format and vice versa. `ClearPageNumbering(bodyAnchor)` removes the
+two attributes (preserving the chapter-numbering ones this surface never writes, and
+removing the element only once nothing is left on it). Addressed by any body block, with
+the governing `w:sectPr` resolved exactly as `GetSectionInfo` resolves it, and synthesized
+if the body has none.
+
+This is the normal way to number pages: set the section once, insert plain fields. A
+`PAGE` field with no switch renders through it.
+
+**The field** — `InsertPageNumberField(anchor, field, format?)` writes the field's own
+`\*` general-formatting switch (`PAGE \* roman`). Omitting `format` — the default —
+emits a plain field, byte-for-byte what earlier versions emitted. A switch *overrides* the
+section for that one field and keeps overriding it if the section later changes, so it is
+the escape hatch, not the default route. The editor's band deliberately inserts plain
+fields for exactly this reason.
+
+Both reject `NumberFormat.Bullet` and a negative start with
+`EditErrorCode.InvalidPageNumbering`: a bullet is a valid **list** format with no
+page-number counterpart in either vocabulary, so accepting it could only mean silently
+writing something else.
+
+`NumberFormat` is reused rather than duplicated — it is already this library's name for
+`ST_NumberFormat`, which is the type of both `w:numFmt` and `w:pgNumType/@w:fmt`.
+`Docxodus/Internal/NumberFormats.cs` is the single owner of the three mappings (OOXML
+token, `\*` switch argument, rendered glyph); the switch spellings are case-significant,
+since `roman` is `i, ii, iii` and `ROMAN` is `I, II, III`. A field's cached result is
+seeded with page 1 rendered in the requested format (`i`, `A`, `1`) rather than a
+hardcoded `"1"`, so a renderer that does not recompute fields agrees with the switch.
+
+`w:pgNumType` has a fixed slot in the `CT_SectPr` sequence. `WordprocessingMLUtil`'s
+`Order_sectPr` + `InsertSectPrChildInOrder` place it there — the same slot-insert
+discipline as `EnsureSettingsChildInOrder`, and now the single owner of that ordering for
+`w:titlePg` too (`DocxSession` and `IrMarkupRenderer` previously each carried a private
+"what follows titlePg" list).
+
+**Read-back:** `SectionInfo.PageNumberStart` / `PageNumberFormat` (wire
+`pageNumberStart`/`pageNumberFormat`; `docx-scalpel` `page_number_start`/
+`page_number_format`). Both are *omitted* when the attribute is absent rather than
+defaulted, because "continues the previous section in Word's default format" is a
+different claim from "starts at 1 in decimal" — a UI that cannot tell them apart writes
+attributes the document never had.
+
 ### The editor region
 
 The browser `DocxEditor` ships the visual affordance as **docked bands** — see
 `docs/architecture/ir_editor_feasibility.md` § "Header/footer editing region". Story
 paragraphs there are ordinary editable blocks addressed by their `p:hdr1:<unid>` anchors,
 which every text/format mutation on this page already accepts.
+
+The band chrome carries the section's page-number **format** and **start-at** controls
+(`setPageNumbering`/`clearPageNumbering`/`pageNumbering` on `DocxEditor`). They sit on both
+bands and show the same values, because they describe the section rather than either story.
 
 ### Not yet
 
@@ -404,8 +506,13 @@ which every text/format mutation on this page already accepts.
   assigns Unids to the main document part only, so header/footer content carries no
   `data-anchor`; and pagination clones one header node onto every page, so N pages would
   mean N DOM nodes sharing one anchor. The docked bands avoid both.
-- **Page-number formatting** (`w:pgNumType` start/format, `PAGE \* roman`) — v1 emits a
-  plain `PAGE`/`NUMPAGES`; field switches are a follow-up.
+- **Chapter page numbering** (`w:pgNumType/@w:chapStyle`/`@w:chapSep` — "1-1, 1-2" numbers
+  derived from a heading style). `ClearPageNumbering` preserves those attributes when a
+  document already has them, but nothing writes them.
+- **Recomputing a field's cached result.** The number a page-number field shows in a
+  non-paginated render is the value cached in the file; Word recomputes on open, and the
+  paginated preview substitutes the real per-page number (below), but a continuous-mode
+  render still shows the cached one.
 
 ## Tier B: footnotes & endnotes (issue #276)
 
@@ -614,6 +721,68 @@ rendering notes, appeared as a stray empty footnote with no citation.
   note anchors — they resolve against a projection that omits the part. Family behavior, identical
   to `SetHeaderText` with `Headers` excluded.
 
+## Comments (issues #300 and #317)
+
+Native Word comment authoring — real `w:comment` markup the Reviewing pane shows, not the
+Tier E annotation overlay (which stays: it solves a different problem, semantic tagging for
+external tools). Follows the #274/#276 part-creation pattern: the `WordprocessingCommentsPart`
+and the `CommentText`/`CommentReference` styles are find-or-created on first use, and part
+create/delete is undo/redo-reconciled by `ReconcileCommentsPart` (the `ReconcileNoteParts`
+twin — `DocumentSnapshot` carries the part's relationship id). Mechanics live in
+`Internal/CommentOps.cs` (the `AnnotationOps` split). Exposed in .NET, WASM/npm
+(`addComment`/`addCommentReply`/`setCommentResolved`/`updateComment`/`removeComment`/
+`listComments`), stdio/`docx-scalpel` (`add_comment`/`add_comment_reply`/
+`set_comment_resolved`/`update_comment`/`remove_comment`/`list_comments`), and the MCP
+server's `docxodus_comment` tool.
+
+### Methods
+
+| Method | Description |
+|--------|-------------|
+| `AddComment(anchorId, span?, author, markdown, initials?, date?)` | Comment on a character span of a body paragraph (`null` span = whole block; the same `SplitRunsForSpan` mechanism annotations use brackets the range with `w:commentRangeStart`/`End`, then the `CommentReference`-styled `w:commentReference` run lands directly after the rangeEnd). The definition gets Word's shape: `CommentText` paragraphs, a leading `w:annotationRef` mark run, `w:id` allocated max+1 over definitions *and* dangling markers. `w:date` is written only when provided — deterministic by default; an Unspecified-kind `DateTime` is treated as UTC. |
+| `AddCommentReply(parentCmtAnchorId, author, markdown, initials?, date?)` | Add a Word-native reply. It gets its own definition, `w:id`, and adjacent `w:commentReference`; range start/end markers stay on the thread root exactly as Word writes them. The reply's `w15:commentEx/@w15:paraIdParent` points to the immediate parent's final-paragraph `w14:paraId`, so child-of-reply chains inherit the root range even though intermediate replies are reference-only. Both new entries begin reopened (`w15:done="0"`). |
+| `UpdateComment(cmtAnchorId, markdown)` | Replace the body paragraphs; `w:id`/`w:author`/`w:initials`/`w:date` are untouched, and the old last paragraph's `w14:paraId` is re-stamped on the new last paragraph so Word's `commentsExtended` reply/resolve metadata stays attached across a body edit. |
+| `SetCommentResolved(cmtAnchorId, resolved)` | Set Word's per-comment `w15:done` state (`true` resolves, `false` reopens). Calling it on a legacy flat comment upgrades that comment with the extension metadata without changing its body anchor or definition identity. |
+| `RemoveComment(cmtAnchorId)` | Kind-guarded delegate to `DeleteBlock`'s `cmt` teardown: definition + marker triple (wrapper run included) everywhere in the package, plus threading pruning (below). |
+| `ListComments()` | Read-only: `CommentListEntry(DefAnchorId, Author, Initials?, Date?, Text)` in comments-part order, with additive init-only `ParentAnchorId?` and `Resolved?` properties (the existing five-argument CLR constructor/deconstructor remains intact). `ParentAnchorId` maps `paraIdParent` back to the parent's stable `cmt` anchor. Both additive fields are absent/null when no `commentEx` entry exists, distinguishing a legacy flat comment from an explicitly reopened one. `Date` is the raw `w:date` string; `Text` is the flattened body (`annotationRef` runs excluded). The numeric `w:id` is never surfaced — comments are addressed by anchor. |
+
+`Created` from `AddComment` or `AddCommentReply` = the definition anchor (kind `cmt`) + its paragraph anchors
+(kind `p`, scope `cmt`) — which are ordinary editable blocks, so `ReplaceText` on a comment
+paragraph and `DeleteBlock` on the definition also work (pinned by `DS364`/`DS329`-style
+tests). Body paragraphs only: Word has no comments-on-comments, so a `cmt`-scope host fails
+with `AnchorWrongKind`; a zero-length span fails with the new `EmptyCommentSpan`.
+
+### Threading metadata (`commentsExtended` / `commentsIds`)
+
+Replies and resolve/reopen find or create the Word extension parts and stamp each participating
+definition's final paragraph with `w14:paraId`. New para/durable ids are deterministic uppercase
+eight-digit hex: max+1 across the ids already present in the package, with collision-free fallback
+at the numeric ceiling. Existing entries, parentage, and done flags are preserved. A reply links
+through `w15:paraIdParent`; `ListComments` resolves that para id back to the parent's `cmt` anchor.
+
+These are relationship-bearing parts, not merely content blobs: `DocumentSnapshot` records their
+relationship ids and XML, and restore reconciles part creation/deletion as well as content. Thus an
+undo of the first reply/resolve removes parts that did not exist before, while redo recreates them
+with their original relationship ids. Removing a comment still prunes its
+`w15:commentEx`/`w16cid:commentId` entries and drops `w15:paraIdParent` attributes that pointed at
+it (a surviving reply becomes top-level instead of dangling). That teardown remains in
+`DeleteBlock`'s `cmt` branch so the generic delete path gets it too.
+
+### `{#cmt:...}` payload tokens stay rejected
+
+`CommentMarkerNotSupported` survives with a narrowed message naming `AddComment`: the
+projection emits `{#cmt:...}` tokens only in the trailing `# Comments` section, never inline
+in body text, so a token in an input payload has no round-trip meaning — the typed op is the
+write path, exactly as `InsertFootnote` is for `[^label]`.
+
+### Not yet
+
+- **Cross-block spans.** A comment range is single-block in v1; Word can span paragraphs.
+- **Comments anchored in header/footer/note stories.** Word allows them; v1 is body-only,
+  matching `InsertFootnote`'s host rule.
+- **Tracked-changes mode.** Consistent with every other insert op, `AddComment` doesn't wrap
+  its markup in `w:ins`.
+
 ## Tier E: Annotations
 
 Anchor-addressed CRUD for the Docxodus annotation system (custom-XML +
@@ -681,6 +850,50 @@ session.FindByKind("h", scope: "body")            // direct read over AnchorInde
 ## SmartQuotes
 
 `DocxSessionSettings.SmartQuotes = true` makes every text-modifying op (`ReplaceText`, `ReplaceTextRange`, `ReplaceMatch`, `ReplaceTextAtSpan`) convert ASCII `"` and `'` in the payload to typographic curly quotes based on context — open at start/after-whitespace/after-open-bracket, close elsewhere. Avoids the cosmetic regression where a fill lands as `"foo"` next to surrounding already-curly `"foo"` text. Default off (pass payloads through unchanged).
+
+## Switching tracked-changes mode mid-session (issue #304)
+
+`Settings.TrackedChanges` and `Settings.RevisionAuthor` seed the session but do
+**not** nail it down: `SetTrackedChanges(TrackedChangeMode)` and
+`SetRevisionAuthor(string?)` switch how *subsequent* mutations are recorded, so a
+workflow can edit directly and flip to `RenderInline` for just the edits that
+should land as reviewable revisions (or change author between phases for
+multi-author output) without a save→close→reopen.
+
+Semantics:
+
+- **Already-applied history is never touched.** Switching to `Accept` does not
+  accept existing `w:ins`/`w:del` (that's `RevisionProcessor` / the MCP server's
+  `accept_all`); switching to `RenderInline` does not retroactively wrap prior
+  direct edits.
+- **Session configuration, not a document mutation.** No undo snapshot is taken;
+  `Undo()`/`Redo()` restore document content only and never change the mode or
+  author. The mutators return `void`, not `EditResult`.
+- Read back the current values via `session.TrackedChanges` / `session.RevisionAuthor`.
+- Wired through every surface: WASM/npm (`setTrackedChanges`/`setRevisionAuthor`),
+  stdio host + docx-scalpel (`set_tracked_changes`/`set_revision_author`), MCP
+  (`docxodus_track_changes` action `set_mode`).
+
+## Per-revision accept/reject (issue #318)
+
+Tracked-change resolution used to be all-or-nothing (`RevisionProcessor` over the whole
+document); the single most common review action — accept one revision, reject another —
+required emulation. Three session ops close that gap:
+
+| Method | Description |
+|--------|-------------|
+| `ListRevisions()` | Read-only: `RevisionListEntry(Id, Type, Author, Date?, Text, AnchorId?)` in document order across body, headers, footers, footnotes, endnotes. Read directly off the live markup — no accept-all/reject-all re-diff — so `Author`/`Date` are the markup's true `w:author`/`w:date` and the call is cheap on large documents. Physically contiguous markup of the same kind+author groups into ONE entry per user-visible change: an inserted paragraph is one revision (runs + mark, `Text` ends in `¶`), a row-deleted table row absorbs its cell markup, a named move pair is one `"move"` entry covering both sides. `Id` (`"rev"` + the group's smallest `w:id`) is stable across calls and across resolution of *other* revisions. `Type` is `"insert"`/`"delete"`/`"move"`/`"format"`. |
+| `AcceptRevision(id)` | Resolve ONE revision, keeping the change: unwrap `w:ins`/`w:moveTo`, carry out `w:del`/`w:moveFrom` (paragraph-mark deletions coalesce into the following paragraph, row deletions drop the row — the last row drops the table), drop the `*PrChange` element keeping current properties. An ordinary undoable mutation returning the `EditResult` envelope (`Modified` = touched blocks, `Removed` = blocks the resolution deleted). |
+| `RejectRevision(id)` | The inverse: remove insertions, restore deletions (`w:delText` → `w:t`, marks stripped), keep a move at its source, restore a format change's stored old properties (preserving the children the `CT_*Base` inner schema excludes — mark revisions on a paragraph-mark `rPr`, header/footer references on `sectPr`, `rPr`/`sectPr` on `pPr`). |
+
+Mechanics live in `Docxodus/Internal/RevisionOps.cs`; the per-element semantics mirror
+`RevisionProcessor`'s transforms, applied to one group in place. An unknown, already-resolved,
+or since-removed id fails with `RevisionNotFound` — re-list for the current set. v1 does not
+enumerate `w:cellIns`/`w:cellDel`/`w:cellMerge`, content-control ins/del ranges, or
+`w:numPr` numbering-ins markers; whole-document accept/reject still handles those. Wired
+through every surface: WASM/npm (`listRevisions`/`acceptRevision`/`rejectRevision`), stdio
+host + docx-scalpel (`list_revisions`/`accept_revision`/`reject_revision`), MCP
+(`docxodus_track_changes` actions `list`/`accept`/`reject` with `revisionId`).
 
 ## ApplyFormat — substring and TextMatch overloads
 
@@ -930,6 +1143,12 @@ The replacement text inherits the formatting of the FIRST run the match spanned.
 
 If you need different per-fragment behavior (e.g., the replacement should be bold even when the first fragment was plain), use `Grep` + bespoke `Raw.GetXml` mutation today, or wait for a future inline-markdown-aware overload.
 
+### Tracked-change behavior
+
+With `TrackedChanges = RenderInline`, all three entry points retain the same surgical boundaries but record them as native Word revisions. Text before and after the span remains in ordinary runs; the selected slices become formatting-preserving `w:r/w:delText` children under `w:del`; and the replacement becomes one `w:r/w:t` under `w:ins`, carrying the first affected run's `w:rPr`. The envelopes use the session revision author, operation timestamp, and fresh revision ids.
+
+Revision wrappers stay inside a match's hyperlink, run-level SDT, `smartTag`, or `fldSimple` container. A match that crosses formatting boundaries keeps one deleted run per source format. Zero-width bookmark/comment/permission/proofing markers and footnote/endnote reference runs remain outside the revision envelopes, so accepting or rejecting the edit cannot silently destroy their relationships. `AcceptRevision`/`RejectRevision`, whole-document accept/reject, and undo/redo therefore resolve surgical edits the same way as full-block tracked replacements. `TrackedChanges = Accept` retains the original direct run-mutation behavior.
+
 ### Ordering and atomicity
 
 Multiple matches in the same paragraph are applied in **reverse document order** so each earlier-offset match's span stays valid after later edits land — the same trick the projector uses for tracked-change accept passes. The whole call records **one** snapshot; `Undo()` rolls every replacement back together.
@@ -1079,10 +1298,12 @@ Errors are grouped by what the agent should do in response, not by where in the 
 | The agent should… | When it sees these codes |
 |---|---|
 | Re-project and re-derive the anchor from current text | `AnchorNotFound` |
-| Re-read the anchor's kind via `GetAnchorInfo`, reissue with the right op or coordinates | `AnchorWrongKind`, `AnchorsNotAdjacent`, `InvalidPosition`, `OffsetOutOfRange` |
+| Re-list revisions (`ListRevisions`) and reissue with a current id | `RevisionNotFound` |
+| Re-read the anchor's kind via `GetAnchorInfo`, reissue with the right op or coordinates | `AnchorWrongKind`, `AnchorsNotAdjacent`, `InvalidPosition`, `OffsetOutOfRange`, `EmptyCommentSpan` |
 | Fix the markdown payload (the message names what's wrong) | `MalformedMarkdown`, `UnsupportedMarkdownSyntax`, `AnchorTokenInPayload` |
 | Call the v1 op the message names, or fall back to `Raw.InsertXml` | `TableInsertNotSupported`, `FootnoteRefNotSupported`, `CommentMarkerNotSupported`, `ImageInsertNotSupported` |
 | Re-query (no `ListStyles()` API in v1; the agent guesses from the projection) | `UnknownStyle`, `InvalidListLevel` |
+| Fix the op's field values (the message names the constraint OOXML can't express) | `InvalidPageNumbering`, `InvalidParagraphFormat`, `InvalidListStartValue`, `InvalidTableStyling` |
 | Use `Raw.GetXml(anchor)` as a template, mutate, resubmit | `MalformedXml`, `DisallowedNamespace`, `IncompatibleElementType`, `ValidationFailed` |
 | Stop, reopen, or accept "no more history" | `SessionDisposed`, `NothingToUndo`, `NothingToRedo` |
 | Should not happen; treat as a bug. Op is rolled back, safe to retry once or report. Full exception is on `session.LastInternalError` | `InternalError` |
@@ -1190,6 +1411,43 @@ session.Undo();
 | Memory at 50-deep undo on a 5 MB DOCX | < 80 MB |
 
 These are aspirations. Microbenchmarks aren't in CI by default — flag in PR if you measure 2× above target.
+
+## Render-plan endpoints (the editor's incremental repaint)
+
+Added for the browser editor's incremental structural repaint; useful to any renderer
+that diffs a view against the session.
+
+- **`ListBlocks()` → `RenderPlan { Body, Footnotes, Endnotes }`** — the ordered
+  top-level render units per scope container: each body `w:p` under its projected kind
+  (`p`/`h`/`li`, via the projector's `KindFor`), each `w:tbl` as ONE `tbl` unit (its
+  rows/cells/cell paragraphs subsumed), and note definitions mirroring **exactly what
+  the HTML renderer's notes section shows** (with ≥1 citation: the cited notes in
+  citation order; with none: every non-separator note in part order — a rendered-but-
+  uncited `continuationNotice` behaves differently in the two cases). Every
+  `RenderUnit` carries `Sig`, a content hash (`UnidHelper.ContentHash`): in-session an
+  element keeps its Unid across edits (ops rebuild children, not the block element),
+  so unid alone cannot reveal an undone text edit or a row insert. Note ids —
+  reference AND definition — are excluded from the hash: a footnote insert shifts
+  every later note's `w:id` with no rendered-content change (marker/list numbering is
+  position-derived chrome).
+- **`ListNotes(endnotes = false)` → `IReadOnlyList<NoteListEntry { Id, DefAnchorId,
+  Ordinal }>`** — footnotes/endnotes in citation order. The k-th marker in document
+  order IS note k (ids ascend in reference order), so a client renumbers rendered note
+  chrome (marker `sup` text, hrefs, `li` ids/values, backrefs) positionally instead of
+  re-rendering every citing block.
+- **`DocxSessionSettings.EmitMarkdownPatch`** (default `true`; wire
+  `emitMarkdownPatch`) — when `false`, mutation ops return `Patch = null` and skip the
+  per-op whole-document re-projection that builds it. Clients that re-render from HTML
+  (the editor) should turn it off.
+- **WASM-only companions** (`DocxSessionBridge`; not in the stdio host, same as
+  `RenderHtml`/`RenderBlockHtml`): `ListAnchors` (the `{anchorIndex}` object without
+  the markdown payload — the editor's per-op anchor-map refresh) and
+  `RenderBlocksHtml(handle, anchorIdsJson, cssPrefix, fabricateClasses)` (batch block
+  render: one throwaway document per call, each target cloned with its real siblings so
+  `w:contextualSpacing` resolves, live `ListItemRetriever` annotations transplanted so
+  an isolated list item renders its true number; a table returns with its generated
+  alignment-`div` wrapper; `fn:`/`en:` anchors return their note paragraphs
+  concatenated; a per-anchor failure maps to JSON `null`).
 
 ## Known limits and open questions
 

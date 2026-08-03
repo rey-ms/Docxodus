@@ -1124,7 +1124,9 @@ namespace Docxodus
                     AddFootnotesEndnotesStyles(consolidatedWDoc);
                 }
 
-                var newConsolidatedDocument = new WmlDocument("consolidated.docx", consolidatedMs.ToArray());
+                var newConsolidatedDocument = new WmlDocument(
+                    "consolidated.docx",
+                    ZipPackageOutputNormalizer.Normalize(consolidatedMs.ToArray()));
                 return newConsolidatedDocument;
             }
         }
@@ -1968,7 +1970,9 @@ namespace Docxodus
                     part.PutXDocument();
                 foreach (var part in wDoc2.ContentParts())
                     part.PutXDocument();
-                var updatedWmlResult = new WmlDocument("Dummy.docx", ms.ToArray());
+                var updatedWmlResult = new WmlDocument(
+                    "Dummy.docx",
+                    ZipPackageOutputNormalizer.Normalize(ms.ToArray()));
                 return updatedWmlResult;
             }
         }

@@ -9,6 +9,7 @@ import type {
   BlockMetadata,
   BulkEditResult,
   CharSpan,
+  CommentListEntry,
   CrossBlockMatch,
   DiffEntry,
   DocumentAnnotation,
@@ -22,19 +23,24 @@ import type {
   FindOptions,
   FormatOp,
   HeaderFooterKind,
+  NumberFormat,
   PageNumberField,
+  PageNumberingOp,
   ParagraphBorderEdge,
   ParagraphFormatOp,
+  TableBorderSpec,
   TableInsertOptions,
+  TableShadingScope,
   ListFormat,
   GrepOptions,
   ListMembership,
   ReplaceOptions,
+  RevisionListEntry,
   SectionInfo,
   TemplatePlaceholder,
   TextMatch,
 } from "./types.js";
-import { ContextBoundary, DiffFormat, PlaceholderKinds, ProjectionDepth } from "./types.js";
+import { ContextBoundary, DiffFormat, PlaceholderKinds, ProjectionDepth, TrackedChangeMode } from "./types.js";
 
 /**
  * Stateful in-memory DOCX editing session keyed by markdown-projection anchor ids.
@@ -216,6 +222,55 @@ export class DocxSession {
     return JSON.parse(this.wasm.DeleteTableColumn(this.handle, cellAnchorId)) as EditResult;
   }
 
+  /**
+   * Table styling, addressed by a cell-paragraph anchor — the post-insert counterpart of
+   * {@link insertTable}'s options (issue #315 Stage A). `setColumnWidths` retunes `w:tblGrid` +
+   * every row's cell width (one positive twip value per column) and pins the table to fixed
+   * layout, exactly as inserting with explicit `columnWidths` would.
+   */
+  setColumnWidths(cellAnchorId: string, widthsTwips: number[]): EditResult {
+    return JSON.parse(
+      this.wasm.SetColumnWidths(this.handle, cellAnchorId, JSON.stringify(widthsTwips)),
+    ) as EditResult;
+  }
+
+  /**
+   * Set the table-level borders (`w:tblPr/w:tblBorders`) of the table containing the anchor.
+   * Only the edges named by `spec.scope` are written; the rest are left untouched. Style
+   * `"none"` removes the targeted edges. Omitting `spec` writes a thin single border all round.
+   */
+  setTableBorders(cellAnchorId: string, spec?: TableBorderSpec): EditResult {
+    return JSON.parse(
+      this.wasm.SetTableBorders(this.handle, cellAnchorId, spec ? JSON.stringify(spec) : ""),
+    ) as EditResult;
+  }
+
+  /**
+   * Shade the cell containing the anchor — or, with scope `"row"`, every cell of its row
+   * (header-row banding). `fill` is a hex RRGGBB triplet (leading '#' tolerated) or `"auto"`;
+   * `null` removes the shading.
+   */
+  setCellShading(
+    cellAnchorId: string,
+    fill: string | null,
+    scope: TableShadingScope = "cell",
+  ): EditResult {
+    return JSON.parse(
+      this.wasm.SetCellShading(this.handle, cellAnchorId, fill ?? "", scope),
+    ) as EditResult;
+  }
+
+  /**
+   * Mark (or unmark) the row containing the anchor as a repeating header row
+   * (`w:trPr/w:tblHeader`), so a multi-page table re-shows it on every page. Word only honors
+   * the flag on a run of rows starting at the table's first row.
+   */
+  setRepeatHeaderRow(cellAnchorId: string, repeat: boolean): EditResult {
+    return JSON.parse(
+      this.wasm.SetRepeatHeaderRow(this.handle, cellAnchorId, repeat),
+    ) as EditResult;
+  }
+
   // ─── Headers / footers / page numbers ────────────────────────────────
 
   /**
@@ -239,11 +294,49 @@ export class DocxSession {
   /**
    * Append a page-number field to the paragraph `anchorId` — typically a header/footer paragraph
    * returned by {@link setFooterText}/{@link setHeaderText}. `"currentPage"` emits a PAGE field,
-   * `"totalPages"` a NUMPAGES field (native complex field with a cached "1"). Center it by setting
-   * the paragraph alignment ({@link setParagraphFormat}). Returns the paragraph anchor in `modified`.
+   * `"totalPages"` a NUMPAGES field (native complex field with a cached result). Center it by
+   * setting the paragraph alignment ({@link setParagraphFormat}). Returns the paragraph anchor in
+   * `modified`.
+   *
+   * `format` writes the field's own `\*` general-formatting switch (`PAGE \* roman` → `i, ii, iii`).
+   * Omitting it — the default — emits a plain field, which is what Word inserts and what follows the
+   * SECTION's format ({@link setPageNumbering}). Prefer the section setting for ordinary page
+   * numbering: a switch here overrides it for this one field and keeps overriding it if the section
+   * later changes.
    */
-  insertPageNumberField(anchorId: string, field: PageNumberField = "currentPage"): EditResult {
-    return JSON.parse(this.wasm.InsertPageNumberField(this.handle, anchorId, field)) as EditResult;
+  insertPageNumberField(
+    anchorId: string,
+    field: PageNumberField = "currentPage",
+    format?: NumberFormat
+  ): EditResult {
+    return JSON.parse(
+      this.wasm.InsertPageNumberField(this.handle, anchorId, field, format ?? "")
+    ) as EditResult;
+  }
+
+  /**
+   * Set the page-numbering properties (`w:pgNumType`) of the section that owns `anchorId` (any body
+   * block in that section) — Word's *Format Page Numbers…* dialog: which number the section starts
+   * at and which format its pages use. Omitted fields on `op` are left unchanged, so the start can
+   * be set without disturbing the format and vice versa. Creates the element, and a trailing
+   * `w:sectPr`, if absent.
+   *
+   * Applying values the section already has is a successful no-op that does NOT consume undo
+   * history — safe to call from a dropdown's change handler.
+   */
+  setPageNumbering(anchorId: string, op: PageNumberingOp): EditResult {
+    return JSON.parse(
+      this.wasm.SetPageNumbering(this.handle, anchorId, JSON.stringify(op))
+    ) as EditResult;
+  }
+
+  /**
+   * Remove the section's page-numbering start/format: it reverts to continuing the previous
+   * section's numbering in Word's default `1, 2, 3`. Chapter-numbering attributes
+   * (`w:chapStyle`/`w:chapSep`) are preserved. A section with nothing to clear is a no-op.
+   */
+  clearPageNumbering(anchorId: string): EditResult {
+    return JSON.parse(this.wasm.ClearPageNumbering(this.handle, anchorId)) as EditResult;
   }
 
   /**
@@ -291,6 +384,117 @@ export class DocxSession {
     return JSON.parse(
       this.wasm.InsertEndnote(this.handle, anchorId, characterOffset, markdown),
     ) as EditResult;
+  }
+
+  // ─── Comments (issue #300) ───────────────────────────────────────────
+
+  /**
+   * Add a **native Word comment** (real `w:comment` markup, visible in Word/Google
+   * Docs/LibreOffice's Reviewing pane — not the {@link addAnnotation} overlay) on the body
+   * paragraph `anchorId`. `span` selects the commented character range; `null` comments the
+   * whole block. On a document with no comments yet this also creates the comments part and
+   * the `CommentText`/`CommentReference` styles. `opts.date` (ISO-8601) is written only when
+   * provided, keeping output deterministic by default.
+   *
+   * Returns the created definition anchor (kind `cmt`) and its paragraph anchors (kind `p`,
+   * scope `cmt`) in `EditResult.created`, so the comment can immediately be edited with
+   * {@link updateComment} or removed with {@link removeComment}.
+   *
+   * Body paragraphs only (Word has no comments-on-comments); a non-body anchor fails with
+   * `anchor_wrong_kind`, a zero-length span with `empty_comment_span`.
+   */
+  addComment(
+    anchorId: string,
+    span: CharSpan | null,
+    author: string,
+    markdown: string,
+    opts?: { initials?: string; date?: string },
+  ): EditResult {
+    const spanJson = span ? JSON.stringify(span) : "";
+    return JSON.parse(
+      this.wasm.AddComment(
+        this.handle,
+        anchorId,
+        spanJson,
+        author,
+        opts?.initials ?? "",
+        opts?.date ?? "",
+        markdown,
+      ),
+    ) as EditResult;
+  }
+
+  /**
+   * Add a native Word reply to `parentCommentAnchorId`. It adds an adjacent reference and
+   * inherits the thread root's range through `w15:paraIdParent`; the required
+   * `commentsExtended.xml` and `commentsIds.xml` parts are created when the parent was flat.
+   */
+  addCommentReply(
+    parentCommentAnchorId: string,
+    author: string,
+    markdown: string,
+    opts?: { initials?: string; date?: string },
+  ): EditResult {
+    return JSON.parse(
+      this.wasm.AddCommentReply(
+        this.handle,
+        parentCommentAnchorId,
+        author,
+        opts?.initials ?? "",
+        opts?.date ?? "",
+        markdown,
+      ),
+    ) as EditResult;
+  }
+
+  /** Replace a comment's body text, addressed by its definition anchor (kind `cmt`); the
+   * comment's author/initials/date are preserved, as is the last paragraph's `w14:paraId`
+   * (Word's reply-threading key). */
+  updateComment(commentAnchorId: string, markdown: string): EditResult {
+    return JSON.parse(this.wasm.UpdateComment(this.handle, commentAnchorId, markdown)) as EditResult;
+  }
+
+  /** Resolve or reopen one comment (`false` reopens it). Flat comments are upgraded with the
+   * paraId-keyed metadata Word uses, and the operation is undoable. */
+  setCommentResolved(commentAnchorId: string, resolved: boolean): EditResult {
+    return JSON.parse(
+      this.wasm.SetCommentResolved(this.handle, commentAnchorId, resolved),
+    ) as EditResult;
+  }
+
+  /** Remove a comment: the definition, its body marker triple everywhere in the package, and
+   * any `commentsExtended`/`commentsIds` threading entries keyed by it. */
+  removeComment(commentAnchorId: string): EditResult {
+    return JSON.parse(this.wasm.RemoveComment(this.handle, commentAnchorId)) as EditResult;
+  }
+
+  /** The document's native Word comments in comments-part order. */
+  listComments(): CommentListEntry[] {
+    return JSON.parse(this.wasm.ListComments(this.handle)) as CommentListEntry[];
+  }
+
+  // ─── Tracked revisions (issue #318) ──────────────────────────────────
+
+  /** Markup-native tracked-revision listing, in document order across body, headers,
+   * footers, footnotes, and endnotes. Ids are stable while the underlying markup
+   * exists and address {@link acceptRevision}/{@link rejectRevision}; authors/dates
+   * are the markup's own (no accept/reject re-diff). */
+  listRevisions(): RevisionListEntry[] {
+    return JSON.parse(this.wasm.ListRevisions(this.handle)) as RevisionListEntry[];
+  }
+
+  /** Accept ONE revision by the id {@link listRevisions} reported — insertions keep
+   * their content, deletions are carried out, a move materializes at its destination,
+   * a format change keeps the new properties. Undoable. */
+  acceptRevision(revisionId: string): EditResult {
+    return JSON.parse(this.wasm.AcceptRevision(this.handle, revisionId)) as EditResult;
+  }
+
+  /** Reject ONE revision by id — the inverse of {@link acceptRevision}: insertions are
+   * removed, deleted content is restored, a move stays at its source, a format change
+   * restores the stored old properties. Undoable. */
+  rejectRevision(revisionId: string): EditResult {
+    return JSON.parse(this.wasm.RejectRevision(this.handle, revisionId)) as EditResult;
   }
 
   // ─── Tier C: formatting ──────────────────────────────────────────────
@@ -341,6 +545,30 @@ export class DocxSession {
   /** Make the paragraph a bullet/numbered list item, or remove list membership ("none"). */
   applyListFormat(anchorId: string, kind: ListFormat): EditResult {
     return JSON.parse(this.wasm.ApplyListFormat(this.handle, anchorId, kind)) as EditResult;
+  }
+
+  /** Apply one list format across the contiguous sibling run from `firstAnchorId` to
+   * `lastAnchorId` inclusive (either document order). Every member shares one `w:num`
+   * instance so the numbering sequence stays intact; the whole range is a single undo step. */
+  applyListFormatRange(firstAnchorId: string, lastAnchorId: string, kind: ListFormat): EditResult {
+    return JSON.parse(
+      this.wasm.ApplyListFormatRange(this.handle, firstAnchorId, lastAnchorId, kind),
+    ) as EditResult;
+  }
+
+  /** Restart the anchored list item's numbering at `value` — Word's *Set Numbering Value…*.
+   * Writes a `w:startOverride` on a dedicated `w:num` instance and repoints the anchored item
+   * plus every following member of its sequence, so a mid-list restart splits the sequence
+   * exactly like Word (earlier items keep their numbers, the tail continues from `value`). */
+  setListStartOverride(anchorId: string, value: number): EditResult {
+    return JSON.parse(this.wasm.SetListStartOverride(this.handle, anchorId, value)) as EditResult;
+  }
+
+  /** Remove the numbering restart from the anchored item's whole sequence (the inverse of
+   * {@link setListStartOverride}); the sequence reverts to the definition's own start. A
+   * sequence with no override at the item's level is a successful no-op. */
+  clearListStartOverride(anchorId: string): EditResult {
+    return JSON.parse(this.wasm.ClearListStartOverride(this.handle, anchorId)) as EditResult;
   }
 
   // ─── Tier D: cell content ────────────────────────────────────────────
@@ -867,6 +1095,19 @@ export class DocxSession {
 
   // ─── Lifecycle ───────────────────────────────────────────────────────
 
+  /**
+   * Switch how subsequent mutations are recorded (issue #304). Session configuration,
+   * not a document mutation: not undoable, and already-applied markup is never touched.
+   */
+  setTrackedChanges(mode: TrackedChangeMode): void {
+    this.wasm.SetTrackedChanges(this.handle, mode);
+  }
+
+  /** Author stamped on subsequent tracked-change markup; `null` restores the "docxodus" default. */
+  setRevisionAuthor(author: string | null): void {
+    this.wasm.SetRevisionAuthor(this.handle, author ?? "");
+  }
+
   undo(): boolean {
     return this.wasm.Undo(this.handle);
   }
@@ -904,5 +1145,5 @@ export function openDocxSession(
   return new DocxSession(handle, bridge);
 }
 
-export type { AnchorInfo, AnchorRef, AnchorTargetRef, BlockSlice, CharSpan, CrossBlockMatch, DocumentAnnotation, DocxSessionProjection, DocxSessionSettings, EditError, EditErrorCode, EditResult, FindOptions, FormatOp, GrepOptions, MarkdownPatch, PlaceholderKind, ReplaceOptions, RunFormatting, RunFragment, TemplatePlaceholder, TextMatch } from "./types.js";
+export type { AnchorInfo, AnchorRef, AnchorTargetRef, BlockSlice, CharSpan, CommentListEntry, CrossBlockMatch, DocumentAnnotation, DocxSessionProjection, DocxSessionSettings, EditError, EditErrorCode, EditResult, FindOptions, FormatOp, GrepOptions, MarkdownPatch, PlaceholderKind, ReplaceOptions, RunFormatting, RunFragment, TemplatePlaceholder, TextMatch } from "./types.js";
 export { ContextBoundary, PlaceholderKinds } from "./types.js";

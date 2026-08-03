@@ -434,6 +434,7 @@ namespace Docxodus
                             new XElement(W.t,
                                 new XAttribute(XNamespace.Xml + "space", "preserve"),
                                 li));
+                        XElement previousListItemRun = null;
 
                         AdjustFontAttributes(wDoc, listItemRun, null, listItemRunProps, settings);
 
@@ -532,6 +533,17 @@ namespace Docxodus
                             dateAtt = paraInsElement.Attribute(W.date);
                         }
 
+                        // An inserted pilcrow on the PREVIOUS paragraph can mean this paragraph
+                        // is a newly split-off list item: pressing Enter inside an existing
+                        // paragraph with track changes on leaves the ins-marked mark on the
+                        // first half, while the second half (this paragraph) keeps the original,
+                        // unmarked pilcrow — its number position is the new one. But when the
+                        // previous paragraph is itself a wholly inserted paragraph (its own
+                        // pilcrow AND all its content inserted — the shape WmlComparer/DocxDiff
+                        // emit for a brand-new or moved-in paragraph), the insertion is fully
+                        // self-contained there; rejecting it leaves this paragraph exactly where
+                        // it was, so its number must NOT be styled as an insertion (nor
+                        // attributed to that revision's author).
                         var paragraphBefore = element
                             .SiblingsBeforeSelfReverseDocumentOrder()
                             .FirstOrDefault();
@@ -542,7 +554,7 @@ namespace Docxodus
                                 .Elements(W.rPr)
                                 .Elements(W.ins)
                                 .FirstOrDefault();
-                            if (paraInsElement2 != null)
+                            if (paraInsElement2 != null && !IsWhollyInsertedParagraph(paragraphBefore))
                             {
                                 isInserted = true;
                                 authorAtt = paraInsElement2.Attribute(W.author);
@@ -598,6 +610,51 @@ namespace Docxodus
 
                             if (thisNumPr == null && thisNumPrChange != null)
                                 isDeleted = true;
+                        }
+
+                        // w:numberingChange carries the label Word displayed before an automatic-list
+                        // cascade (for example, an inserted item changing this paragraph from "(a)" to
+                        // "(b)"). The final label alone is not an adequate redline: it makes every shifted
+                        // paragraph look unchanged. Render the original marker as deleted and the current
+                        // marker as inserted. A wholly deleted/moved-from paragraph has no live marker of its
+                        // own, so use the recorded original in place of the counter value recomputed against
+                        // the merged redline document.
+                        var numberingChange = element
+                            .Elements(W.pPr)
+                            .Elements(W.numPr)
+                            .Elements(W.numberingChange)
+                            .FirstOrDefault();
+                        var originalMarker = (string)numberingChange?.Attribute(W.original);
+                        bool hasVisibleNumberingChange =
+                            !string.IsNullOrEmpty(originalMarker) &&
+                            !string.Equals(originalMarker, li, StringComparison.Ordinal);
+
+                        if (isDeleted && !string.IsNullOrEmpty(originalMarker))
+                        {
+                            listItemRun = CloneListItemRunWithMarker(listItemRun, originalMarker);
+                        }
+                        else if (!isInserted && hasVisibleNumberingChange)
+                        {
+                            var highestId = wDoc
+                                .MainDocumentPart
+                                .GetXDocument()
+                                .Descendants()
+                                .Attributes(W.id)
+                                .Select(id => int.TryParse((string)id, out var parsed) ? parsed : 0)
+                                .DefaultIfEmpty(0)
+                                .Max();
+
+                            var originalRun = CloneListItemRunWithMarker(listItemRun, originalMarker);
+                            previousListItemRun = new XElement(W.del,
+                                new XAttribute(W.id, highestId + 1),
+                                numberingChange.Attribute(W.author),
+                                numberingChange.Attribute(W.date),
+                                (XElement)TransformToDeleted(originalRun));
+                            listItemRun = new XElement(W.ins,
+                                new XAttribute(W.id, highestId + 2),
+                                numberingChange.Attribute(W.author),
+                                numberingChange.Attribute(W.date),
+                                listItemRun);
                         }
 
                         if (isDeleted)
@@ -669,6 +726,7 @@ namespace Docxodus
                             new XAttribute(PtOpenXml.AbstractNumId, abstractNumId),
                             listItemHtmlAttributes,
                             newParaProps,
+                            previousListItemRun,
                             listItemRun,
                             tabRun,
                             element.Elements().Where(e => e.Name != W.pPr).Select(n => NormalizeListItemsTransform(fai, wDoc, n, settings)));
@@ -682,6 +740,45 @@ namespace Docxodus
                     element.Nodes().Select(n => NormalizeListItemsTransform(fai, wDoc, n, settings)));
             }
             return node;
+        }
+
+        /// <summary>
+        /// True when every content-bearing child of the paragraph is revision-inserted
+        /// (<c>w:ins</c> or <c>w:moveTo</c>) — the shape WmlComparer/DocxDiff emit for a
+        /// brand-new or moved-in paragraph. Range markers, bookmarks and other non-content
+        /// chrome are ignored; a paragraph with no content at all counts as wholly inserted.
+        /// A plain (or deleted) run means the paragraph carried pre-existing content, so the
+        /// inserted pilcrow on it SPLIT an existing paragraph rather than inserting a new one.
+        /// </summary>
+        private static bool IsWhollyInsertedParagraph(XElement paragraph)
+        {
+            return paragraph
+                .Elements()
+                // Only real WordprocessingML children matter — by the time
+                // NormalizeListItems runs, annotation has appended pt14:pPr/pt14:rPr
+                // helper elements to every paragraph.
+                .Where(e => e.Name.Namespace == W.w)
+                .Where(e =>
+                    e.Name != W.pPr &&
+                    e.Name != W.bookmarkStart &&
+                    e.Name != W.bookmarkEnd &&
+                    e.Name != W.commentRangeStart &&
+                    e.Name != W.commentRangeEnd &&
+                    e.Name != W.proofErr &&
+                    e.Name != W.moveToRangeStart &&
+                    e.Name != W.moveToRangeEnd &&
+                    e.Name != W.moveFromRangeStart &&
+                    e.Name != W.moveFromRangeEnd)
+                .All(e => e.Name == W.ins || e.Name == W.moveTo);
+        }
+
+        private static XElement CloneListItemRunWithMarker(XElement listItemRun, string marker)
+        {
+            var clone = new XElement(listItemRun);
+            var text = clone.Descendants(W.t).FirstOrDefault();
+            if (text != null)
+                text.Value = marker;
+            return clone;
         }
 
         private static object TransformToDeleted(XNode node)

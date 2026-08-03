@@ -30,6 +30,8 @@ from .enums import (
     EditErrorCode,
     EmptyParagraphMode,
     HeaderFooterKind,
+    LineSpacingRule,
+    ParagraphAlignment,
     PlaceholderKind,
     PlaceholderKinds,
     ProjectionScopes,
@@ -42,6 +44,8 @@ __all__ = [
     "Anchor",
     "CharSpan",
     "FormatOp",
+    "ParagraphBorderEdge",
+    "ParagraphFormatOp",
     "EditError",
     "EditResult",
     "MarkdownPatch",
@@ -265,6 +269,13 @@ class SectionInfo:
     header_refs: tuple[HeaderFooterRef, ...] = ()
     #: Footer references in declaration order, each with its ``w:type``.
     footer_refs: tuple[HeaderFooterRef, ...] = ()
+    #: The page number this section starts at (``w:pgNumType/@w:start``). ``None`` when the
+    #: section continues the previous section's numbering.
+    page_number_start: int | None = None
+    #: This section's page-number format (``w:pgNumType/@w:fmt``). ``None`` means Word's default
+    #: ``1, 2, 3`` — deliberately not reported as ``DECIMAL``, so a caller can tell "inherits"
+    #: from "explicitly decimal" and avoid writing an attribute the document never had.
+    page_number_format: NumberFormat | None = None
 
     @classmethod
     def _from_wire(cls, d: Mapping[str, Any]) -> "SectionInfo":
@@ -283,6 +294,15 @@ class SectionInfo:
             # .get: an older host that predates the refs still decodes.
             header_refs=tuple(HeaderFooterRef._from_wire(r) for r in d.get("headerRefs", ())),
             footer_refs=tuple(HeaderFooterRef._from_wire(r) for r in d.get("footerRefs", ())),
+            # Omitted by the host when the attribute is absent — "inherit", not a default value.
+            page_number_start=(
+                int(d["pageNumberStart"]) if d.get("pageNumberStart") is not None else None
+            ),
+            page_number_format=(
+                NumberFormat._from_wire(d["pageNumberFormat"])
+                if d.get("pageNumberFormat") is not None
+                else None
+            ),
         )
 
 
@@ -332,6 +352,77 @@ class FormatOp:
         if self.code is not None: out["code"] = self.code
         if self.color is not None: out["color"] = self.color
         if self.run_style is not None: out["runStyle"] = self.run_style
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ParagraphBorderEdge:
+    """One edge of a paragraph border (a ``w:pBdr`` child — ``w:top``/``w:bottom``) for
+    :attr:`ParagraphFormatOp.top_border`/:attr:`ParagraphFormatOp.bottom_border`.
+
+    When an edge is set, fields left ``None`` fall back to the host's defaults (style
+    "single", size 6 eighths-of-a-point ≈0.75pt, color "auto", space 1pt).
+    """
+
+    style: str | None = None
+    size: int | None = None
+    color: str | None = None
+    space: int | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.style is not None: out["style"] = self.style
+        if self.size is not None: out["size"] = self.size
+        if self.color is not None: out["color"] = self.color
+        if self.space is not None: out["space"] = self.space
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ParagraphFormatOp:
+    """Paragraph-level formatting changes for ``DocxSession.set_paragraph_format``.
+
+    Each field is tri-state: ``None`` leaves that property unchanged. ``clear_borders=True``
+    removes the entire ``w:pBdr`` (all paragraph borders) before applying any
+    ``top_border``/``bottom_border`` set in this same op — this is how an S-1-style horizontal
+    rule paragraph gets (or loses) its bottom border.
+
+    Indent/spacing fields are absolute values in twips (1440 twips = 1 inch; 20 twips = 1pt)
+    and must be >= 0. ``first_line_indent`` (``w:ind/@w:firstLine``) and ``hanging_indent``
+    (``w:ind/@w:hanging``) share one either/or slot in Word — setting one removes the other,
+    and an op carrying both is rejected with ``INVALID_PARAGRAPH_FORMAT``. ``line_spacing``
+    (``w:spacing/@w:line``) is measured per ``line_spacing_rule``: 240ths of a line under
+    ``AUTO`` (the default when the rule is omitted — 240 = single, 360 = 1.5x, 480 = double),
+    twips under ``EXACT``/``AT_LEAST``; a rule without ``line_spacing`` is rejected.
+    """
+
+    alignment: ParagraphAlignment | None = None
+    indent_delta: int | None = None
+    first_line_indent: int | None = None
+    hanging_indent: int | None = None
+    spacing_before: int | None = None
+    spacing_after: int | None = None
+    line_spacing: int | None = None
+    line_spacing_rule: LineSpacingRule | None = None
+    page_break_before: bool | None = None
+    top_border: ParagraphBorderEdge | None = None
+    bottom_border: ParagraphBorderEdge | None = None
+    clear_borders: bool | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.alignment is not None: out["alignment"] = self.alignment.value
+        if self.indent_delta is not None: out["indentDelta"] = self.indent_delta
+        if self.first_line_indent is not None: out["firstLineIndent"] = self.first_line_indent
+        if self.hanging_indent is not None: out["hangingIndent"] = self.hanging_indent
+        if self.spacing_before is not None: out["spacingBefore"] = self.spacing_before
+        if self.spacing_after is not None: out["spacingAfter"] = self.spacing_after
+        if self.line_spacing is not None: out["lineSpacing"] = self.line_spacing
+        if self.line_spacing_rule is not None: out["lineSpacingRule"] = self.line_spacing_rule.value
+        if self.page_break_before is not None: out["pageBreakBefore"] = self.page_break_before
+        if self.top_border is not None: out["topBorder"] = self.top_border.to_wire()
+        if self.bottom_border is not None: out["bottomBorder"] = self.bottom_border.to_wire()
+        if self.clear_borders is not None: out["clearBorders"] = self.clear_borders
         return out
 
 
@@ -543,6 +634,74 @@ class EditResult:
             patch=MarkdownPatch._from_wire(patch_d) if patch_d else None,
             error=EditError._from_wire(err_d) if err_d else None,
             annotation_id=d.get("annotationId"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CommentListEntry:
+    """One native Word comment, in comments-part order — see ``Session.list_comments``.
+
+    ``anchor_id`` addresses the definition (kind ``cmt``) for ``update_comment``/
+    ``remove_comment``; ``date`` is the raw ``w:date`` attribute string (``None`` when
+    absent); ``text`` is the flattened body (paragraphs joined by a space, the
+    ``w:annotationRef`` mark excluded). ``parent_anchor_id`` and ``resolved`` are
+    populated only when the comment has a ``commentsExtended.xml`` entry; ``None``
+    distinguishes a legacy/flat comment from an explicitly reopened one. The numeric
+    ``w:id`` is deliberately not surfaced — comments are addressed by anchor everywhere.
+    """
+
+    anchor_id: str
+    author: str
+    initials: str | None = None
+    date: str | None = None
+    text: str = ""
+    parent_anchor_id: str | None = None
+    resolved: bool | None = None
+
+    @classmethod
+    def _from_wire(cls, d: Mapping[str, Any]) -> "CommentListEntry":
+        return cls(
+            anchor_id=d["anchorId"],
+            author=d.get("author", "unknown"),
+            initials=d.get("initials"),
+            date=d.get("date"),
+            text=d.get("text", ""),
+            parent_anchor_id=d.get("parentAnchorId"),
+            resolved=d.get("resolved"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionListEntry:
+    """One tracked revision read directly off the live markup — see
+    ``Session.list_revisions``.
+
+    ``id`` is stable while the underlying markup exists (derived from the markup's
+    own ``w:id`` attributes — resolving OTHER revisions never renames it) and is what
+    ``accept_revision``/``reject_revision`` address. ``type`` is ``"insert"``,
+    ``"delete"``, ``"move"`` (a linked move pair — both sides resolve together), or
+    ``"format"``. ``author``/``date`` are the markup's true ``w:author``/``w:date``
+    (``date`` ``None`` when absent). ``text`` is the revision's visible text (deleted
+    text for deletions, ``¶`` for a revised paragraph mark, the affected text for
+    format changes). ``anchor_id`` is the containing block's anchor when addressable.
+    """
+
+    id: str
+    type: str
+    author: str
+    date: str | None = None
+    text: str = ""
+    anchor_id: str | None = None
+
+    @classmethod
+    def _from_wire(cls, d: Mapping[str, Any]) -> "RevisionListEntry":
+        return cls(
+            id=d["id"],
+            type=d.get("type", ""),
+            author=d.get("author", "unknown"),
+            date=d.get("date"),
+            text=d.get("text", ""),
+            anchor_id=d.get("anchorId"),
         )
 
 

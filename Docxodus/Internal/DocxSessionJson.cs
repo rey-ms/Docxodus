@@ -35,6 +35,65 @@ internal static class DocxSessionJson
             _ => PageNumberField.CurrentPage,
         };
 
+    /// <summary>
+    /// Wire → <see cref="NumberFormat"/>, where an EMPTY or absent token means "no format
+    /// specified" rather than a default — the distinction the tri-state page-numbering surface is
+    /// built on. Unlike <see cref="NumberFormats.ParseOoxml"/>, an unrecognized non-empty token also
+    /// reads as null so a typo cannot silently become <see cref="NumberFormat.Decimal"/>; the typed
+    /// clients (TypeScript union, Python enum) constrain the value long before it gets here.
+    /// </summary>
+    public static NumberFormat? ParseNumberFormatOrNull(string? s) => s switch
+    {
+        "decimal" => NumberFormat.Decimal,
+        "upperLetter" => NumberFormat.UpperLetter,
+        "lowerLetter" => NumberFormat.LowerLetter,
+        "upperRoman" => NumberFormat.UpperRoman,
+        "lowerRoman" => NumberFormat.LowerRoman,
+        "bullet" => NumberFormat.Bullet,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Parse a <see cref="PageNumberingOp"/> from <c>{ start?: int, format?: string }</c>. An
+    /// omitted field stays null, which is what "leave this attribute unchanged" means on the op.
+    /// </summary>
+    public static PageNumberingOp ParsePageNumberingOp(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return new PageNumberingOp();
+        using var doc = JsonDocument.Parse(json);
+        return ParsePageNumberingOp(doc.RootElement);
+    }
+
+    /// <summary>Element overload — the stdio host already holds a parsed request body.</summary>
+    public static PageNumberingOp ParsePageNumberingOp(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return new PageNumberingOp();
+        int? start = root.TryGetProperty("start", out var s) && s.ValueKind == JsonValueKind.Number
+            ? s.GetInt32()
+            : null;
+        return new PageNumberingOp
+        {
+            Start = start,
+            Format = ParseNumberFormatOrNull(TryGetString(root, "format", null)),
+        };
+    }
+
+    /// <summary>Lenient wire-name → enum: unknown/absent falls back to Accept, mirroring
+    /// ParseSettings' historical behavior. Strict callers (MCP set_mode) do their own switch.</summary>
+    public static TrackedChangeMode ParseTrackedChangeMode(string? mode) => mode switch
+    {
+        "render_inline" => TrackedChangeMode.RenderInline,
+        "strip_deletions" => TrackedChangeMode.StripDeletions,
+        _ => TrackedChangeMode.Accept,
+    };
+
+    public static string TrackedChangeModeName(TrackedChangeMode mode) => mode switch
+    {
+        TrackedChangeMode.RenderInline => "render_inline",
+        TrackedChangeMode.StripDeletions => "strip_deletions",
+        _ => "accept",
+    };
+
     public static DocxSessionSettings ParseSettings(string settingsJson)
     {
         if (string.IsNullOrEmpty(settingsJson)) return new DocxSessionSettings();
@@ -42,16 +101,11 @@ internal static class DocxSessionJson
         var root = doc.RootElement;
         int undoDepth = TryGetInt(root, "undoDepth", 50);
         bool validateRawOps = TryGetBool(root, "validateRawOps", false);
-        var trackedStr = TryGetString(root, "trackedChanges", "accept");
-        var tracked = trackedStr switch
-        {
-            "render_inline" => TrackedChangeMode.RenderInline,
-            "strip_deletions" => TrackedChangeMode.StripDeletions,
-            _ => TrackedChangeMode.Accept,
-        };
+        var tracked = ParseTrackedChangeMode(TryGetString(root, "trackedChanges", "accept"));
         var revisionAuthor = TryGetString(root, "revisionAuthor", null);
         bool persistAnchorIds = TryGetBool(root, "persistAnchorIds", false);
         bool smartQuotes = TryGetBool(root, "smartQuotes", false);
+        bool emitMarkdownPatch = TryGetBool(root, "emitMarkdownPatch", true);
         bool captureInitialProjection = TryGetBool(root, "captureInitialProjection", true);
         var projectionSettings = root.TryGetProperty("projectionSettings", out var ps) && ps.ValueKind == JsonValueKind.Object
             ? ParseProjectionSettings(ps)
@@ -64,6 +118,7 @@ internal static class DocxSessionJson
             RevisionAuthor = revisionAuthor,
             PersistAnchorIds = persistAnchorIds,
             SmartQuotes = smartQuotes,
+            EmitMarkdownPatch = emitMarkdownPatch,
             CaptureInitialProjection = captureInitialProjection,
             ProjectionSettings = projectionSettings,
         };
@@ -123,8 +178,11 @@ internal static class DocxSessionJson
 
     /// <summary>
     /// Parse a ParagraphFormatOp wire object: { alignment?: "left"|"center"|"right"|"justify",
-    /// indentDelta?: int (twips), pageBreakBefore?: bool }. Missing fields leave that property
-    /// unchanged.
+    /// indentDelta?: int (twips), firstLineIndent?/hangingIndent?: int (twips, mutually exclusive),
+    /// spacingBefore?/spacingAfter?: int (twips), lineSpacing?: int (240ths of a line under "auto",
+    /// twips under "exact"/"atLeast"), lineSpacingRule?: "auto"|"exact"|"atLeast",
+    /// pageBreakBefore?: bool, topBorder?/bottomBorder?: BorderEdge, clearBorders?: bool }.
+    /// Missing fields leave that property unchanged.
     /// </summary>
     public static ParagraphFormatOp ParseParagraphFormatOp(string json)
     {
@@ -139,13 +197,23 @@ internal static class DocxSessionJson
             "justify" or "both" => ParagraphAlignment.Justify,
             _ => null,
         };
-        int? indentDelta = root.TryGetProperty("indentDelta", out var d) && d.ValueKind == JsonValueKind.Number
-            ? d.GetInt32()
-            : null;
+        LineSpacingRule? lineRule = TryGetString(root, "lineSpacingRule", null)?.ToLowerInvariant() switch
+        {
+            "auto" => LineSpacingRule.Auto,
+            "exact" or "exactly" => LineSpacingRule.Exact,
+            "atleast" => LineSpacingRule.AtLeast,
+            _ => null,
+        };
         return new ParagraphFormatOp
         {
             Alignment = align,
-            IndentDelta = indentDelta,
+            IndentDelta = TryGetIntNullable(root, "indentDelta"),
+            FirstLineIndent = TryGetIntNullable(root, "firstLineIndent"),
+            HangingIndent = TryGetIntNullable(root, "hangingIndent"),
+            SpacingBefore = TryGetIntNullable(root, "spacingBefore"),
+            SpacingAfter = TryGetIntNullable(root, "spacingAfter"),
+            LineSpacing = TryGetIntNullable(root, "lineSpacing"),
+            LineSpacingRule = lineRule,
             PageBreakBefore = TryGetBoolNullable(root, "pageBreakBefore"),
             TopBorder = ParseBorderEdge(root, "topBorder"),
             BottomBorder = ParseBorderEdge(root, "bottomBorder"),
@@ -210,11 +278,75 @@ internal static class DocxSessionJson
         };
     }
 
-    /// <summary>Parse a list-format kind string ("bullet" | "decimal"/"number" | "none").</summary>
+    /// <summary>Parse a JSON array of integers (e.g. column widths in twips). Non-number entries
+    /// become 0 so the session-side validation rejects them; empty/absent json → empty list.</summary>
+    public static List<int> ParseIntArray(string json)
+    {
+        var result = new List<int>();
+        if (string.IsNullOrEmpty(json)) return result;
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            foreach (var item in doc.RootElement.EnumerateArray())
+                result.Add(item.ValueKind == JsonValueKind.Number ? item.GetInt32() : 0);
+        return result;
+    }
+
+    /// <summary>Parse a <see cref="TableBorderSpec"/> ({ scope?, style?, size?, color? });
+    /// empty json → all defaults (thin single border on every edge).</summary>
+    public static TableBorderSpec ParseTableBorderSpec(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return new TableBorderSpec();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var scope = TryGetString(root, "scope", null)?.ToLowerInvariant() switch
+        {
+            "outside" => TableBorderScope.Outside,
+            "inside" => TableBorderScope.Inside,
+            _ => TableBorderScope.All,
+        };
+        TryGetIntNullable(root, "size", out var size);
+        return new TableBorderSpec
+        {
+            Scope = scope,
+            Style = TryGetString(root, "style", null),
+            Size = size,
+            Color = TryGetString(root, "color", null),
+        };
+    }
+
+    /// <summary>"row" → <see cref="TableShadingScope.Row"/>; anything else → Cell.</summary>
+    public static TableShadingScope ParseTableShadingScope(string? scope) =>
+        string.Equals(scope, "row", System.StringComparison.OrdinalIgnoreCase)
+            ? TableShadingScope.Row : TableShadingScope.Cell;
+
+    /// <summary>Parse the OOXML row-height rule token used by the bridge.</summary>
+    public static TableRowHeightRule ParseTableRowHeightRule(string? rule) =>
+        rule?.ToLowerInvariant() switch
+        {
+            "auto" => TableRowHeightRule.Auto,
+            "exact" => TableRowHeightRule.Exact,
+            _ => TableRowHeightRule.AtLeast,
+        };
+
+    /// <summary>
+    /// Parse a list-format kind token (case-insensitive camelCase of the <see cref="ListFormat"/>
+    /// member: "bullet", "decimal", "lowerLetter", "upperRoman", "decimalParenthesis", …; "none"
+    /// or anything unrecognized maps to <see cref="ListFormat.None"/>, matching the historical
+    /// leniency of this parser).
+    /// </summary>
     public static ListFormat ParseListFormat(string? kind) => kind?.ToLowerInvariant() switch
     {
         "bullet" => ListFormat.Bullet,
         "decimal" or "number" or "numbered" => ListFormat.Decimal,
+        "lowerletter" => ListFormat.LowerLetter,
+        "upperletter" => ListFormat.UpperLetter,
+        "lowerroman" => ListFormat.LowerRoman,
+        "upperroman" => ListFormat.UpperRoman,
+        "decimalparenthesis" => ListFormat.DecimalParenthesis,
+        "lowerletterparenthesis" => ListFormat.LowerLetterParenthesis,
+        "upperletterparenthesis" => ListFormat.UpperLetterParenthesis,
+        "lowerromanparenthesis" => ListFormat.LowerRomanParenthesis,
+        "upperromanparenthesis" => ListFormat.UpperRomanParenthesis,
         _ => ListFormat.None,
     };
 
@@ -240,6 +372,9 @@ internal static class DocxSessionJson
 
     public static bool? TryGetBoolNullable(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False) ? v.GetBoolean() : (bool?)null;
+
+    public static int? TryGetIntNullable(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : (int?)null;
 
     public static string? TryGetString(JsonElement root, string name, string? fallback) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : fallback;
@@ -560,6 +695,133 @@ internal static class DocxSessionJson
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The projection's anchor index WITHOUT the markdown payload — the shape the
+    /// editor's anchor-map refresh needs. Emits the same <c>{"anchorIndex":{…}}</c>
+    /// object <see cref="SerializeProjection"/> nests, so clients parse identically;
+    /// serialized from the cheap index-only entries (previews empty).
+    /// </summary>
+    public static string SerializeAnchorIndex(IReadOnlyDictionary<string, AnchorTarget> index)
+    {
+        var sb = new StringBuilder(64 + index.Count * 96);
+        sb.Append("{\"anchorIndex\":{");
+        bool first = true;
+        foreach (var kv in index)
+        {
+            if (!first) sb.Append(',');
+            first = false;
+            sb.Append(JsonString(kv.Key)).Append(":{")
+              .Append("\"partUri\":").Append(JsonString(kv.Value.PartUri))
+              .Append(",\"unid\":").Append(JsonString(kv.Value.Unid))
+              .Append(",\"kind\":").Append(JsonString(kv.Value.Anchor.Kind))
+              .Append(",\"scope\":").Append(JsonString(kv.Value.Anchor.Scope))
+              .Append('}');
+        }
+        sb.Append("}}");
+        return sb.ToString();
+    }
+
+    public static string SerializeRenderPlan(RenderPlan plan)
+    {
+        var sb = new StringBuilder(256);
+        void Units(string key, System.Collections.Generic.IReadOnlyList<RenderUnit> units)
+        {
+            sb.Append('"').Append(key).Append("\":[");
+            for (int i = 0; i < units.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":").Append(JsonString(units[i].Id))
+                  .Append(",\"kind\":").Append(JsonString(units[i].Kind));
+                if (units[i].Sig is { } sig)
+                    sb.Append(",\"sig\":").Append(JsonString(sig));
+                sb.Append('}');
+            }
+            sb.Append(']');
+        }
+        sb.Append('{');
+        Units("body", plan.Body);
+        sb.Append(',');
+        Units("footnotes", plan.Footnotes);
+        sb.Append(',');
+        Units("endnotes", plan.Endnotes);
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    public static string SerializeNoteList(IReadOnlyList<NoteListEntry> notes)
+    {
+        var sb = new StringBuilder(64 + notes.Count * 64);
+        sb.Append('[');
+        for (int i = 0; i < notes.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append("{\"id\":").Append(JsonString(notes[i].Id))
+              .Append(",\"defAnchorId\":").Append(JsonString(notes[i].DefAnchorId))
+              .Append(",\"ordinal\":").Append(notes[i].Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture))
+              .Append('}');
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    public static string SerializeCommentList(IReadOnlyList<CommentListEntry> comments)
+    {
+        var sb = new StringBuilder(64 + comments.Count * 96);
+        sb.Append('[');
+        for (int i = 0; i < comments.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var c = comments[i];
+            sb.Append("{\"anchorId\":").Append(JsonString(c.DefAnchorId))
+              .Append(",\"author\":").Append(JsonString(c.Author));
+            if (c.Initials is not null) sb.Append(",\"initials\":").Append(JsonString(c.Initials));
+            if (c.Date is not null) sb.Append(",\"date\":").Append(JsonString(c.Date));
+            sb.Append(",\"text\":").Append(JsonString(c.Text));
+            if (c.ParentAnchorId is not null)
+                sb.Append(",\"parentAnchorId\":").Append(JsonString(c.ParentAnchorId));
+            if (c.Resolved.HasValue)
+                sb.Append(",\"resolved\":").Append(c.Resolved.Value ? "true" : "false");
+            sb.Append('}');
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    /// <summary>Serialize <see cref="DocxSession.ListRevisions"/> output:
+    /// <c>[{"id","type","author","date"?,"text","anchorId"?}]</c> (date/anchorId
+    /// omitted when null).</summary>
+    public static string SerializeRevisionList(IReadOnlyList<RevisionListEntry> revisions)
+    {
+        var sb = new StringBuilder(64 + revisions.Count * 128);
+        sb.Append('[');
+        for (int i = 0; i < revisions.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var r = revisions[i];
+            sb.Append("{\"id\":").Append(JsonString(r.Id))
+              .Append(",\"type\":").Append(JsonString(r.Type))
+              .Append(",\"author\":").Append(JsonString(r.Author));
+            if (r.Date is not null) sb.Append(",\"date\":").Append(JsonString(r.Date));
+            sb.Append(",\"text\":").Append(JsonString(r.Text));
+            if (r.AnchorId is not null) sb.Append(",\"anchorId\":").Append(JsonString(r.AnchorId));
+            sb.Append('}');
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Parse an ISO-8601 comment date from the wire; null/empty → null (the deterministic
+    /// no-date default). An unparseable string throws <see cref="System.FormatException"/> at
+    /// the transport layer — the <see cref="ParseHeaderFooterKind"/> precedent, never a
+    /// silent drop.
+    /// </summary>
+    public static System.DateTime? ParseCommentDate(string? iso) =>
+        string.IsNullOrEmpty(iso)
+            ? null
+            : System.DateTime.Parse(iso, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind);
+
     public static string SerializeAnchorTargets(IReadOnlyList<AnchorTarget> targets)
     {
         var sb = new StringBuilder(targets.Count * 128 + 2);
@@ -723,6 +985,12 @@ internal static class DocxSessionJson
         sb.Append(']');
         AppendHeaderFooterRefs(sb, ",\"headerRefs\":", info.HeaderRefs);
         AppendHeaderFooterRefs(sb, ",\"footerRefs\":", info.FooterRefs);
+        // Omitted, not null-valued, when absent — an absent w:pgNumType attribute is "inherit", and
+        // the optional TypeScript/Python fields read that as undefined/None.
+        if (info.PageNumberStart is { } pnStart)
+            sb.Append(",\"pageNumberStart\":").Append(pnStart);
+        if (info.PageNumberFormat is { } pnFormat)
+            sb.Append(",\"pageNumberFormat\":").Append(JsonString(NumberFormatToString(pnFormat)));
         sb.Append('}');
         return sb.ToString();
     }
@@ -749,16 +1017,7 @@ internal static class DocxSessionJson
         _ => "default",
     };
 
-    private static string NumberFormatToString(NumberFormat f) => f switch
-    {
-        NumberFormat.Decimal => "decimal",
-        NumberFormat.UpperLetter => "upperLetter",
-        NumberFormat.LowerLetter => "lowerLetter",
-        NumberFormat.UpperRoman => "upperRoman",
-        NumberFormat.LowerRoman => "lowerRoman",
-        NumberFormat.Bullet => "bullet",
-        _ => "decimal",
-    };
+    private static string NumberFormatToString(NumberFormat f) => NumberFormats.ToOoxml(f);
 
     public static string SerializeAnnotations(IReadOnlyList<DocumentAnnotation> anns)
     {

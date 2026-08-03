@@ -14,6 +14,8 @@ __all__ = [
     "Position",
     "HeaderFooterKind",
     "PageNumberField",
+    "ParagraphAlignment",
+    "ListFormat",
     "EditErrorCode",
     "PlaceholderKind",
     "PlaceholderKinds",
@@ -62,6 +64,52 @@ class PageNumberField(str, Enum):
     TOTAL_PAGES = "totalPages"
 
 
+class ParagraphAlignment(str, Enum):
+    """Paragraph alignment for ``ParagraphFormatOp.alignment`` (maps to ``w:jc``;
+    ``JUSTIFY`` writes ``w:val="both"``)."""
+
+    LEFT = "left"
+    CENTER = "center"
+    RIGHT = "right"
+    JUSTIFY = "justify"
+
+
+class LineSpacingRule(str, Enum):
+    """How ``ParagraphFormatOp.line_spacing`` is interpreted (``w:spacing/@w:lineRule``).
+
+    Under ``AUTO`` the value is in 240ths of a line (240 = single, 360 = 1.5x,
+    480 = double); under ``EXACT``/``AT_LEAST`` it is a height in twips
+    (20 twips = 1pt — e.g. 480 = exactly 24pt).
+    """
+
+    AUTO = "auto"
+    EXACT = "exact"
+    AT_LEAST = "atLeast"
+
+
+class ListFormat(str, Enum):
+    """List format for ``apply_list_format`` / ``apply_list_format_range``.
+
+    The plain numbered formats render ``1.`` / ``a.`` / ``i.`` level text; the
+    ``*_PARENTHESIS`` variants render ``(1)`` / ``(a)`` / ``(i)`` — same ``w:numFmt``,
+    different ``w:lvlText`` (the legal-drafting presets). ``NONE`` strips inline list
+    membership.
+    """
+
+    NONE = "none"
+    BULLET = "bullet"
+    DECIMAL = "decimal"
+    LOWER_LETTER = "lowerLetter"
+    UPPER_LETTER = "upperLetter"
+    LOWER_ROMAN = "lowerRoman"
+    UPPER_ROMAN = "upperRoman"
+    DECIMAL_PARENTHESIS = "decimalParenthesis"
+    LOWER_LETTER_PARENTHESIS = "lowerLetterParenthesis"
+    UPPER_LETTER_PARENTHESIS = "upperLetterParenthesis"
+    LOWER_ROMAN_PARENTHESIS = "lowerRomanParenthesis"
+    UPPER_ROMAN_PARENTHESIS = "upperRomanParenthesis"
+
+
 class EditErrorCode(str, Enum):
     """All ``EditResult.error.code`` values the .NET surface can emit.
 
@@ -83,12 +131,20 @@ class EditErrorCode(str, Enum):
     INVALID_POSITION = "invalid_position"
     UNKNOWN_STYLE = "unknown_style"
     INVALID_LIST_LEVEL = "invalid_list_level"
+    INVALID_LIST_START_VALUE = "invalid_list_start_value"
+    INVALID_PAGE_NUMBERING = "invalid_page_numbering"
+    INVALID_PARAGRAPH_FORMAT = "invalid_paragraph_format"
     MALFORMED_XML = "malformed_xml"
     DISALLOWED_NAMESPACE = "disallowed_namespace"
     INCOMPATIBLE_ELEMENT_TYPE = "incompatible_element_type"
     VALIDATION_FAILED = "validation_failed"
     NOTHING_TO_UNDO = "nothing_to_undo"
     NOTHING_TO_REDO = "nothing_to_redo"
+    DUPLICATE_ANNOTATION_ID = "duplicate_annotation_id"
+    ANNOTATION_NOT_FOUND = "annotation_not_found"
+    EMPTY_ANNOTATION_SPAN = "empty_annotation_span"
+    EMPTY_COMMENT_SPAN = "empty_comment_span"
+    REVISION_NOT_FOUND = "revision_not_found"
     INTERNAL_ERROR = "internal_error"
 
     @classmethod

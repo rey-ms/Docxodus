@@ -1,0 +1,356 @@
+#nullable enable
+
+using System.Collections.Generic;
+
+namespace Docxodus.McpServer;
+
+/// <summary>One MCP tool advertised by <c>tools/list</c>. <see cref="InputSchemaJson"/> is a raw
+/// JSON Schema object (draft 2020-12 subset: type/properties/required/enum/description) embedded
+/// verbatim into the response — see <see cref="Dispatcher"/> for what each action actually does.</summary>
+internal sealed record ToolDefinition(string Name, string Description, string InputSchemaJson);
+
+/// <summary>
+/// The tool surface this server advertises: three lifecycle tools (open/save/close) plus eleven
+/// grouped-intent tools, each accepting an <c>action</c> discriminator and action-specific
+/// arguments. See <c>docs/architecture/docx_agent_server.md</c> for the full contract, the
+/// mapping of every action onto the underlying Docxodus API, and the documented capability gaps.
+/// </summary>
+internal static class ToolCatalog
+{
+    public static readonly IReadOnlyList<ToolDefinition> Tools = new[]
+    {
+        new ToolDefinition(
+            "docxodus_open",
+            "Open a .docx file into an in-memory editing session and return a session_id. All other tools (except docxodus_open itself) take that session_id.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "path": { "type": "string", "description": "Location of the .docx within this server's configured document scope. Relative locations resolve under the scope root; an absolute path is accepted only if it falls inside that root. A location outside it is rejected — the scope is set by whoever launched the server and cannot be widened from here." },
+                "trackedChanges": { "type": "string", "enum": ["accept", "render_inline", "strip_deletions"], "description": "How mutating ops record their own edits. 'accept' (default) applies them directly; 'render_inline' wraps them as w:ins/w:del tracked changes; 'strip_deletions' drops deleted content outright." },
+                "revisionAuthor": { "type": "string", "description": "Author name stamped on tracked-change markup when trackedChanges is render_inline." },
+                "undoDepth": { "type": "integer", "description": "Bounded undo-ring depth. Default 50." },
+                "persistAnchorIds": { "type": "boolean", "description": "Default false. When true, docxodus_save keeps the anchor-id bookkeeping in the written file, so a session opened over it later resolves the anchor ids this session hands out. Costs file size (hundreds of KB on a large document) — turn it on only when a workflow needs a close+reopen without losing its anchors (no longer needed just to switch trackedChanges mode — docxodus_track_changes set_mode does that in place). docxodus_save can also override this per call." }
+              },
+              "required": ["path"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_save",
+            "Write a session's current in-memory state back to the document store.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "path": { "type": "string", "description": "Destination within the server's document scope, resolved the same way docxodus_open resolves its path. Defaults to the location the session was opened from (overwrite in place)." },
+                "persistAnchorIds": { "type": "boolean", "description": "Override the session's open-time persistAnchorIds for this save only. true: keep the anchor-id bookkeeping in the written file so reopening it resolves the same anchor ids (an anchor-stable checkpoint, at a file-size cost). false: strip it (a clean deliverable from a session opened with persistAnchorIds true). Absent: use the session's setting." }
+              },
+              "required": ["sessionId"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_close",
+            "Discard a session and free its in-memory document. Unsaved changes are lost.",
+            """
+            { "type": "object", "properties": { "sessionId": { "type": "string" } }, "required": ["sessionId"] }
+            """),
+        new ToolDefinition(
+            "docxodus_get_content",
+            "Read a session's document content in one of several formats.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "format": { "type": "string", "enum": ["markdown", "html", "text", "blocks", "info"], "description": "markdown/text: anchor-addressed markdown projection (text strips the markdown syntax). html: fully rendered HTML. blocks: structural metadata for every addressable block. info: section/page-setup facts plus a document edit summary." },
+                "anchorId": { "type": "string", "description": "Optional. Scope markdown/html/text output to one block and its descendants instead of the whole document. Anchors in body, header (hdr*), footer (ftr*), note, and comment scopes are accepted." }
+              },
+              "required": ["sessionId", "format"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_search",
+            "Find text or structural nodes in a session's document. Returns anchor ids usable directly as the anchorId/cellAnchorId argument of every other tool.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "mode": { "type": "string", "enum": ["text", "regex", "kind", "annotation", "bookmark"], "description": "text: literal substring search (Grep). regex: .NET regex search. kind: all blocks of a structural kind (p, h, li, tbl, tc, ...). annotation: blocks touched by a given annotation id. bookmark: blocks anchored by a given Word bookmark name." },
+                "query": { "type": "string", "description": "The needle: literal text, regex pattern, block kind, annotation id, or bookmark name depending on mode." },
+                "caseSensitive": { "type": "boolean", "description": "Default false (case-insensitive)." },
+                "contextChars": { "type": "integer", "description": "Characters of context captured on each side of a text/regex match. Default 80." },
+                "scope": { "type": "string", "enum": ["body", "headers", "footers", "header_footer", "all"], "description": "text/regex only: package stories to search. Default body preserves existing behavior; headers/footers cover every hdr*/ftr* part, header_footer combines them, and all includes body, running stories, notes, and comments." },
+                "maxResults": { "type": "integer", "description": "Cap the number of matches returned. Default unlimited." }
+              },
+              "required": ["sessionId", "mode", "query"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_edit",
+            "Insert, replace, delete, or undo/redo text and blocks, addressed by anchor id.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["insert_paragraph", "replace_text", "replace_text_range", "delete_block", "delete_range", "delete_section", "split_paragraph", "merge_paragraphs", "undo", "redo"] },
+                "anchorId": { "type": "string", "description": "Target block. Required for every action except delete_range, delete_section, undo, redo." },
+                "position": { "type": "string", "enum": ["before", "after"], "description": "insert_paragraph only." },
+                "markdown": { "type": "string", "description": "insert_paragraph/replace_text payload, in the supported markdown subset (headings, bullet/ordered lists, bold/italic/code/strike, links, hard breaks)." },
+                "find": { "type": "string", "description": "replace_text_range: literal text to find within the block." },
+                "replace": { "type": "string", "description": "replace_text_range: replacement text." },
+                "caseSensitive": { "type": "boolean", "description": "replace_text_range only. Default false." },
+                "toAnchorIdExclusive": { "type": "string", "description": "delete_range: end boundary, exclusive." },
+                "fromAnchorId": { "type": "string", "description": "delete_range: start boundary (use anchorId as the field name for the start would be ambiguous with toAnchorIdExclusive; both are required together)." },
+                "headingAnchorId": { "type": "string", "description": "delete_section: heading whose section (heading + everything until the next same-or-higher heading) should be removed." },
+                "characterOffset": { "type": "integer", "description": "split_paragraph: character offset to split at." },
+                "secondAnchorId": { "type": "string", "description": "merge_paragraphs: the paragraph absorbed into anchorId." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_format",
+            "Apply character or paragraph formatting, addressed by anchor id.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["apply_format", "apply_format_by_substring", "set_paragraph_style", "set_paragraph_format", "set_list_level", "remove_list_membership", "apply_list_format"] },
+                "anchorId": { "type": "string" },
+                "span": { "type": "object", "properties": { "start": { "type": "integer" }, "length": { "type": "integer" } }, "description": "apply_format only. Omit to format the whole block." },
+                "substring": { "type": "string", "description": "apply_format_by_substring: literal text within the block to format." },
+                "format": {
+                  "type": "object",
+                  "description": "apply_format / apply_format_by_substring payload. Omitted fields are left unchanged.",
+                  "properties": {
+                    "bold": { "type": "boolean" }, "italic": { "type": "boolean" }, "underline": { "type": "boolean" },
+                    "strike": { "type": "boolean" }, "code": { "type": "boolean" },
+                    "color": { "type": "string", "description": "Hex RGB, no '#'." },
+                    "vertAlign": { "type": "string", "enum": ["superscript", "subscript", "none"] },
+                    "fontSizePts": { "type": "number" }, "fontFamily": { "type": "string" }
+                  }
+                },
+                "styleId": { "type": "string", "description": "set_paragraph_style: a style id from the document's style definitions (e.g. Heading1)." },
+                "paragraphFormat": {
+                  "type": "object",
+                  "description": "set_paragraph_format payload. Omitted fields are left unchanged.",
+                  "properties": {
+                    "alignment": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+                    "indentDelta": { "type": "integer", "description": "Twips to add to the current left indent (negative to outdent). 1440 twips = 1 inch." },
+                    "firstLineIndent": { "type": "integer", "minimum": 0, "description": "Absolute first-line indent in twips (w:ind/@w:firstLine; 1440 = 1 inch, 720 = 0.5 inch). 0 = explicitly none. Mutually exclusive with hangingIndent (Word stores one or the other); setting it removes any hanging indent." },
+                    "hangingIndent": { "type": "integer", "minimum": 0, "description": "Absolute hanging indent in twips (w:ind/@w:hanging; 1440 = 1 inch) — every line EXCEPT the first starts this far right of the left edge. Mutually exclusive with firstLineIndent; setting it removes any first-line indent." },
+                    "spacingBefore": { "type": "integer", "minimum": 0, "description": "Absolute space above the paragraph in twips (w:spacing/@w:before). 20 twips = 1pt, so 240 = 12pt." },
+                    "spacingAfter": { "type": "integer", "minimum": 0, "description": "Absolute space below the paragraph in twips (w:spacing/@w:after). 20 twips = 1pt, so 240 = 12pt." },
+                    "lineSpacing": { "type": "integer", "minimum": 0, "description": "Line spacing (w:spacing/@w:line). Units depend on lineSpacingRule: under \"auto\" (the default) it is 240ths of a line (240 = single, 360 = 1.5x, 480 = double); under \"exact\"/\"atLeast\" it is twips (20 = 1pt, so 480 = 24pt)." },
+                    "lineSpacingRule": { "type": "string", "enum": ["auto", "exact", "atLeast"], "description": "How lineSpacing is measured (w:spacing/@w:lineRule). Requires lineSpacing in the same call." },
+                    "pageBreakBefore": { "type": "boolean" },
+                    "topBorder": {
+                      "type": "object",
+                      "description": "Adds/replaces the paragraph's top border (w:pBdr/w:top).",
+                      "properties": {
+                        "style": { "type": "string", "description": "Border line style, e.g. single/double/thick/dotted/dashed. Default \"single\"." },
+                        "size": { "type": "integer", "description": "Border weight in eighths of a point. Default 6 (≈0.75pt); a heavy rule ≈ 18-24." },
+                        "color": { "type": "string", "description": "Hex RGB without '#', or \"auto\". Default \"auto\"." },
+                        "space": { "type": "integer", "description": "Padding between border and text, in points. Default 1." }
+                      }
+                    },
+                    "bottomBorder": {
+                      "type": "object",
+                      "description": "Adds/replaces the paragraph's bottom border (w:pBdr/w:bottom). This is what an S-1-style horizontal rule is: an (often empty) paragraph with a bottom border.",
+                      "properties": {
+                        "style": { "type": "string", "description": "Border line style, e.g. single/double/thick/dotted/dashed. Default \"single\"." },
+                        "size": { "type": "integer", "description": "Border weight in eighths of a point. Default 6 (≈0.75pt); a heavy rule ≈ 18-24." },
+                        "color": { "type": "string", "description": "Hex RGB without '#', or \"auto\". Default \"auto\"." },
+                        "space": { "type": "integer", "description": "Padding between border and text, in points. Default 1." }
+                      }
+                    },
+                    "clearBorders": { "type": "boolean", "description": "Remove the entire w:pBdr (all paragraph borders) before applying topBorder/bottomBorder in this same call." }
+                  }
+                },
+                "levelDelta": { "type": "integer", "description": "set_list_level: +1 indents one level, -1 outdents one level." },
+                "listFormat": { "type": "string", "enum": ["bullet", "decimal", "lowerLetter", "upperLetter", "lowerRoman", "upperRoman", "decimalParenthesis", "lowerLetterParenthesis", "upperLetterParenthesis", "lowerRomanParenthesis", "upperRomanParenthesis", "none"], "description": "apply_list_format: converts the paragraph into (or out of) a real, auto-numbered Word list. *Parenthesis variants render '(1)'/'(a)'/'(i)'." }
+              },
+              "required": ["sessionId", "action", "anchorId"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_create",
+            "Insert new structural content: paragraphs, headings, tables, horizontal rules, footnotes/endnotes, running headers/footers, page-number fields.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["insert_paragraph", "insert_heading", "insert_table", "insert_horizontal_rule", "insert_footnote", "insert_endnote", "insert_page_number_field", "set_header_text", "set_footer_text", "ensure_header_footer_visible"] },
+                "anchorId": { "type": "string", "description": "Reference block for insert_paragraph/insert_heading/insert_table/insert_horizontal_rule (paired with position), or the citing paragraph for insert_footnote/insert_endnote, or the target paragraph for insert_page_number_field." },
+                "bodyAnchorId": { "type": "string", "description": "set_header_text/set_footer_text/ensure_header_footer_visible: a body block identifying the section whose running story or visibility flags should change." },
+                "position": { "type": "string", "enum": ["before", "after"] },
+                "text": { "type": "string", "description": "insert_heading: heading text (plain, not markdown)." },
+                "level": { "type": "integer", "minimum": 1, "maximum": 6, "description": "insert_heading: 1-6." },
+                "markdown": { "type": "string", "description": "insert_paragraph / insert_footnote / insert_endnote / set_header_text / set_footer_text payload." },
+                "rows": { "type": "integer" }, "columns": { "type": "integer" },
+                "cellContents": { "type": "array", "items": { "type": "string" }, "description": "insert_table: row-major markdown per cell." },
+                "cellAlignment": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+                "columnWidths": { "type": "array", "items": { "type": "integer" }, "description": "insert_table: twips per column, left to right." },
+                "borderless": { "type": "boolean" },
+                "ruleStyle": { "type": "string", "enum": ["single", "double", "thick"], "description": "insert_horizontal_rule." },
+                "characterOffset": { "type": "integer", "description": "insert_footnote/insert_endnote: character offset within the citing paragraph." },
+                "kind": { "type": "string", "enum": ["default", "first", "even"], "description": "set_header_text/set_footer_text/ensure_header_footer_visible: running-story kind. first/even authoring also enables the corresponding Word visibility setting; ensure_header_footer_visible enables it for an already-referenced story." },
+                "field": { "type": "string", "enum": ["current_page", "total_pages"], "description": "insert_page_number_field." },
+                "numberFormat": { "type": "string", "enum": ["decimal", "upperLetter", "lowerLetter", "upperRoman", "lowerRoman"], "description": "insert_page_number_field: optional explicit \\* switch format." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_list",
+            "Manage list membership: promote a paragraph (or a whole contiguous run of paragraphs) to a real auto-numbered Word list, renumber/indent, restart numbering, or drop membership. apply_format_range keeps every member in ONE shared w:num instance so the sequence numbers stay intact — use it instead of per-item apply_format when converting an existing list. set_start is Word's 'Set Numbering Value…': restart (or seed) the item's numbering at startValue — a mid-list restart splits the sequence like Word does; clear_start removes the restart from the item's whole sequence.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["apply_format", "apply_format_range", "set_level", "set_start", "clear_start", "remove", "get_membership"] },
+                "anchorId": { "type": "string", "description": "Target paragraph for every action except apply_format_range. remove accepts paragraph, heading, or list-item anchors and overrides style-inherited numbering when necessary." },
+                "startValue": { "type": "integer", "description": "set_start: the number the item restarts at (>= 0), e.g. 5 to make this item render as '5.'" },
+                "firstAnchorId": { "type": "string", "description": "apply_format_range: first paragraph of the contiguous sibling run (inclusive)." },
+                "lastAnchorId": { "type": "string", "description": "apply_format_range: last paragraph of the run (inclusive; either document order)." },
+                "listFormat": { "type": "string", "enum": ["bullet", "decimal", "lowerLetter", "upperLetter", "lowerRoman", "upperRoman", "decimalParenthesis", "lowerLetterParenthesis", "upperLetterParenthesis", "lowerRomanParenthesis", "upperRomanParenthesis", "none"], "description": "apply_format / apply_format_range: creates real w:numPr numbering. Plain numbered formats render '1.'/'a.'/'i.'; *Parenthesis variants render '(1)'/'(a)'/'(i)' (legal-drafting presets). 'none' strips membership." },
+                "levelDelta": { "type": "integer", "description": "set_level: +1 indents, -1 outdents." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_comment",
+            "Create and manage native Word review comments (real w:comment markup — visible in Word/Google Docs/LibreOffice's Reviewing pane): comment on a character span, reply in the same native thread, resolve/reopen, update, remove, or list. Comments are addressed by their cmt anchor (from add/reply's created list or the projection's # Comments section). list reports parentAnchorId/resolved when Word extension metadata exists. For the semantic highlight/label overlay see docxodus_annotate.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["add", "reply", "resolve", "update", "remove", "list"] },
+                "anchorId": { "type": "string", "description": "add: the body paragraph to comment on." },
+                "span": { "type": "object", "properties": { "start": { "type": "integer" }, "length": { "type": "integer" } }, "description": "add: character range within the paragraph. Omit to comment on the whole block." },
+                "author": { "type": "string", "description": "add/reply: comment author (required)." },
+                "initials": { "type": "string", "description": "add/reply: optional author initials." },
+                "date": { "type": "string", "description": "add/reply: optional ISO-8601 timestamp; w:date is written only when provided (omitting keeps output deterministic)." },
+                "markdown": { "type": "string", "description": "add/reply/update: the comment body (same markdown subset as other payloads)." },
+                "commentAnchorId": { "type": "string", "description": "reply: parent comment; resolve/update/remove: target comment definition anchor (kind cmt)." },
+                "resolved": { "type": "boolean", "description": "resolve: true marks done (default); false reopens while preserving thread parentage." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_annotate",
+            "Create and manage anchor-addressed annotations: a highlight + label overlay stored in a bookmark and a custom-XML part, for semantically tagging regions for external tools (e.g. OpenContracts). Not a Word review comment — those live in docxodus_comment.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["add", "update", "remove", "move", "list", "find"] },
+                "anchorId": { "type": "string", "description": "add/move: block to attach the annotation to." },
+                "span": { "type": "object", "properties": { "start": { "type": "integer" }, "length": { "type": "integer" } }, "description": "add/move: character range within the block. Omit to annotate the whole block." },
+                "annotationId": { "type": "string", "description": "update/remove/move: id of an existing annotation. add: optional; a 16-char hex id is generated if omitted." },
+                "labelId": { "type": "string", "description": "add: category id, e.g. 'REVIEW_NOTE'." },
+                "label": { "type": "string", "description": "add: human-readable text." },
+                "color": { "type": "string", "description": "add: hex highlight color, e.g. '#FFEB3B'." },
+                "author": { "type": "string" },
+                "update": {
+                  "type": "object",
+                  "description": "update action payload. Omitted fields are left unchanged.",
+                  "properties": {
+                    "labelId": { "type": "string" }, "label": { "type": "string" },
+                    "color": { "type": "string" }, "author": { "type": "string" }
+                  }
+                },
+                "newAnchorId": { "type": "string", "description": "move: new target block." },
+                "newSpan": { "type": "object", "properties": { "start": { "type": "integer" }, "length": { "type": "integer" } }, "description": "move: new character range." },
+                "query": { "type": "string", "description": "find: annotation id to look up." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_track_changes",
+            "List, selectively accept/reject (by revisionId), or bulk-resolve tracked changes (w:ins/w:del/w:moveFrom/w:moveTo/w:*PrChange) already present in the document — or switch how the session records its OWN subsequent edits (set_mode).",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "accept", "reject", "accept_all", "reject_all", "set_mode"], "description": "'list' reads revisions directly off the live markup — each entry carries a stable id, the markup's true author/date, its text, and the containing block's anchorId. 'accept'/'reject' resolve ONE revision by revisionId (undoable via docxodus_undo; other revisions keep their ids). 'accept_all'/'reject_all' resolve the whole document (not undoable — the session is rebound to the transformed bytes). 'set_mode' switches the session's own recording mode mid-workflow (issue #304)." },
+                "revisionId": { "type": "string", "description": "accept/reject: the id from 'list' (e.g. 'rev101'). Unknown or already-resolved ids fail with revision_not_found — re-list for the current set." },
+                "author": { "type": "string", "description": "list: only return revisions by this author." },
+                "changeType": { "type": "string", "enum": ["insert", "delete", "move", "format"], "description": "list: only return revisions of this type. A 'move' entry is a linked pair — accepting/rejecting it resolves both sides." },
+                "mode": { "type": "string", "enum": ["accept", "render_inline", "strip_deletions"], "description": "set_mode: how SUBSEQUENT mutations are recorded (same values as docxodus_open's trackedChanges). Never touches already-applied edits — accept does not resolve existing revisions (use accept/accept_all), render_inline does not retroactively track prior direct edits. Not undoable." },
+                "revisionAuthor": { "type": "string", "description": "set_mode: author stamped on subsequent tracked-change markup. Absent = leave the current author unchanged; empty string = reset to the 'docxodus' default." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_mutations",
+            "Apply (or preview) a batch of docxodus_edit/docxodus_format/docxodus_create/docxodus_table/docxodus_list/docxodus_comment actions as one atomic-feeling sequence, with a single aggregate result.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "mode": { "type": "string", "enum": ["apply", "preview"], "description": "preview applies every step, records the result, then undoes them all before returning — nothing is left changed." },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "tool": { "type": "string", "enum": ["docxodus_edit", "docxodus_format", "docxodus_create", "docxodus_table", "docxodus_list", "docxodus_comment"] },
+                      "args": { "type": "object", "description": "The same arguments that tool's action takes, minus sessionId (inherited from the batch)." }
+                    },
+                    "required": ["tool", "args"]
+                  }
+                }
+              },
+              "required": ["sessionId", "mode", "steps"]
+            }
+            """),
+        new ToolDefinition(
+            "docxodus_table",
+            "Create tables, edit their rows/columns/cell content, and style them after insert (column widths, borders, shading, and row layout).",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "sessionId": { "type": "string" },
+                "action": { "type": "string", "enum": ["insert", "insert_row", "insert_column", "delete_row", "delete_column", "replace_cell_content", "set_column_widths", "set_borders", "set_shading", "set_repeat_header_row", "set_row_options"] },
+                "anchorId": { "type": "string", "description": "insert: reference block (paired with position)." },
+                "position": { "type": "string", "enum": ["before", "after"], "description": "insert: relative to anchorId. insert_row/insert_column: relative to cellAnchorId." },
+                "rows": { "type": "integer" }, "columns": { "type": "integer" },
+                "cellContents": { "type": "array", "items": { "type": "string" } },
+                "cellAlignment": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+                "columnWidths": { "type": "array", "items": { "type": "integer" } },
+                "borderless": { "type": "boolean" },
+                "cellAnchorId": { "type": "string", "description": "insert_row/insert_column/delete_row/delete_column/set_*: a 'p' (paragraph-inside-the-cell) anchor in the target cell/row/table, e.g. from docxodus_table's own insert result or docxodus_search. replace_cell_content: the cell's own 'tc' anchor instead (e.g. from docxodus_search with mode kind, query 'tc') — these two anchor kinds are not interchangeable." },
+                "markdown": { "type": "string", "description": "replace_cell_content payload." },
+                "widths": { "type": "array", "items": { "type": "integer" }, "description": "set_column_widths: one positive twip width per column, left→right (1440 = 1 inch). Rewrites w:tblGrid + every cell width and pins the table to fixed layout." },
+                "borderScope": { "type": "string", "enum": ["all", "outside", "inside"], "description": "set_borders: which edges to write (default all). Untargeted edges are left unchanged." },
+                "borderStyle": { "type": "string", "description": "set_borders: OOXML border style — single (default), double, thick, dotted, dashed, …, or none to remove the targeted edges." },
+                "borderSize": { "type": "integer", "description": "set_borders: weight in eighths of a point (default 4 = 0.5pt)." },
+                "borderColor": { "type": "string", "description": "set_borders: hex RRGGBB (no '#') or auto (default)." },
+                "fill": { "type": "string", "description": "set_shading: hex RRGGBB (leading '#' tolerated) or auto; omit/empty to remove the shading." },
+                "shadingScope": { "type": "string", "enum": ["cell", "row"], "description": "set_shading: just the anchor's cell (default) or every cell of its row — header-row banding." },
+                "repeat": { "type": "boolean", "description": "set_repeat_header_row/set_row_options: true marks the anchor's row as a repeating header row (w:tblHeader; Word honors it on a run of rows starting at row 1), false unmarks." },
+                "allowBreakAcrossPages": { "type": "boolean", "description": "set_row_options: true permits a row to split across pages; false writes w:cantSplit." },
+                "heightTwips": { "type": "integer", "minimum": 0, "description": "set_row_options: explicit row height in twips (20 twips = 1pt); zero removes an existing height." },
+                "heightRule": { "type": "string", "enum": ["auto", "atLeast", "exact"], "description": "set_row_options: how Word interprets a positive heightTwips value (default atLeast)." }
+              },
+              "required": ["sessionId", "action"]
+            }
+            """),
+    };
+}

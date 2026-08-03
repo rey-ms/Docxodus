@@ -31,12 +31,14 @@ from .enums import (
     ContextBoundary,
     DiffFormat,
     HeaderFooterKind,
+    ListFormat,
     PageNumberField,
     PlaceholderKinds,
     Position,
     ProjectionDepth,
     ProjectionScopes,
     RegexOptions,
+    TrackedChangeMode,
     WhitespaceMode,
 )
 from .types import (
@@ -46,6 +48,7 @@ from .types import (
     BlockMetadata,
     BulkEditResult,
     CharSpan,
+    CommentListEntry,
     CrossBlockMatch,
     DocumentAnnotation,
     DocxDiffConflict,
@@ -64,7 +67,10 @@ from .types import (
     HtmlOptions,
     ListMembership,
     MarkdownProjection,
+    NumberFormat,
+    ParagraphFormatOp,
     ReplaceOptions,
+    RevisionListEntry,
     SectionInfo,
     TemplatePlaceholder,
     TextMatch,
@@ -399,9 +405,20 @@ class DocxSession:
 
     # -- core IO ----------------------------------------------------------
 
-    def save(self) -> bytes:
-        """Serialize the (mutated) document back to DOCX bytes. Does not close the session."""
-        result = self._call("save", {})
+    def save(self, persist_anchor_ids: bool | None = None) -> bytes:
+        """Serialize the (mutated) document back to DOCX bytes. Does not close the session.
+
+        ``persist_anchor_ids`` overrides the session's open-time
+        :attr:`DocxSessionSettings.persist_anchor_ids` for this save only:
+        ``True`` keeps the anchor-id bookkeeping in the bytes so a session opened
+        over them later resolves the same anchor ids (an anchor-stable checkpoint,
+        at a file-size cost); ``False`` strips it (a clean deliverable from a
+        session opened anchor-stable); ``None`` (default) uses the session's setting.
+        """
+        args: dict[str, Any] = {}
+        if persist_anchor_ids is not None:
+            args["persistAnchorIds"] = persist_anchor_ids
+        result = self._call("save", args)
         return base64.b64decode(result["docxB64"])
 
     def to_html(self, options: HtmlOptions | None = None) -> str:
@@ -413,6 +430,20 @@ class DocxSession:
         if not isinstance(html, str):
             raise TypeError(f"session_to_html: expected str, got {type(html).__name__}")
         return html
+
+    def set_tracked_changes(self, mode: TrackedChangeMode) -> None:
+        """Switch how subsequent mutations are recorded (issue #304).
+
+        Session configuration, not a document mutation: not undoable, and
+        already-applied markup is never touched — switching to ``ACCEPT`` does
+        not resolve existing revisions, and switching to ``RENDER_INLINE`` does
+        not retroactively track prior direct edits.
+        """
+        self._call("set_tracked_changes", {"mode": mode.value})
+
+    def set_revision_author(self, author: str | None) -> None:
+        """Author stamped on subsequent tracked-change markup; ``None`` restores the ``"docxodus"`` default."""
+        self._call("set_revision_author", {"author": author})
 
     def undo(self) -> bool:
         """Undo one snapshot. Returns ``True`` if the undo ring had something to pop."""
@@ -924,16 +955,60 @@ class DocxSession:
         )
 
     def insert_page_number_field(
-        self, anchor_id: str, field: PageNumberField = PageNumberField.CURRENT_PAGE
+        self,
+        anchor_id: str,
+        field: PageNumberField = PageNumberField.CURRENT_PAGE,
+        format: NumberFormat | None = None,
     ) -> EditResult:
         """Append a page-number field to the paragraph ``anchor_id`` (typically a header/footer
         paragraph). ``CURRENT_PAGE`` emits a ``PAGE`` field, ``TOTAL_PAGES`` a ``NUMPAGES`` field.
-        Returns the affected paragraph anchor in ``EditResult.modified``."""
+        Returns the affected paragraph anchor in ``EditResult.modified``.
+
+        ``format`` writes the field's own ``\\*`` general-formatting switch (``PAGE \\* roman`` →
+        ``i, ii, iii``). Omitting it — the default — emits a plain field, which is what Word inserts
+        and what follows the SECTION's format (:meth:`set_page_numbering`). Prefer the section
+        setting for ordinary page numbering: a switch here overrides it for this one field and keeps
+        overriding it if the section later changes. ``NumberFormat.BULLET`` is rejected.
+        """
+        args: dict[str, Any] = {"anchorId": anchor_id, "field": field.value}
+        if format is not None:
+            args["format"] = format.value
+        return EditResult._from_wire(self._call("insert_page_number_field", args))
+
+    def set_page_numbering(
+        self,
+        anchor_id: str,
+        start: int | None = None,
+        format: NumberFormat | None = None,
+    ) -> EditResult:
+        """Set the page-numbering properties (``w:pgNumType``) of the section that owns
+        ``anchor_id`` (any body block in that section) — Word's *Format Page Numbers…* dialog.
+
+        ``start`` is the page number the section starts at (e.g. ``1`` to restart at a section
+        break); ``format`` is the format its pages use (e.g. ``NumberFormat.LOWER_ROMAN`` for
+        ``i, ii, iii`` front matter). Passing ``None`` for either leaves that attribute unchanged,
+        so the start can be set without disturbing the format and vice versa. Creates the element,
+        and a trailing ``w:sectPr``, if absent.
+
+        Applying values the section already has is a successful no-op that does not consume undo
+        history. ``NumberFormat.BULLET`` and a negative ``start`` are rejected with
+        ``EditErrorCode.INVALID_PAGE_NUMBERING``.
+        """
+        op: dict[str, Any] = {}
+        if start is not None:
+            op["start"] = start
+        if format is not None:
+            op["format"] = format.value
         return EditResult._from_wire(
-            self._call(
-                "insert_page_number_field",
-                {"anchorId": anchor_id, "field": field.value},
-            )
+            self._call("set_page_numbering", {"anchorId": anchor_id, "op": op})
+        )
+
+    def clear_page_numbering(self, anchor_id: str) -> EditResult:
+        """Remove the section's page-numbering start/format: it reverts to continuing the previous
+        section's numbering in Word's default ``1, 2, 3``. Chapter-numbering attributes
+        (``w:chapStyle``/``w:chapSep``) are preserved. A section with nothing to clear is a no-op."""
+        return EditResult._from_wire(
+            self._call("clear_page_numbering", {"anchorId": anchor_id})
         )
 
     def ensure_header_footer_visible(
@@ -1005,6 +1080,136 @@ class DocxSession:
             )
         )
 
+    # -- Comments (issue #300) --------------------------------------------
+
+    def add_comment(
+        self,
+        anchor_id: str,
+        span: CharSpan | None,
+        author: str,
+        markdown: str,
+        initials: str | None = None,
+        date: str | None = None,
+    ) -> EditResult:
+        """Add a **native Word comment** (real ``w:comment`` markup, visible in Word's
+        Reviewing pane — not the :meth:`add_annotation` overlay) on the body paragraph
+        ``anchor_id``. ``span`` selects the commented character range; ``None`` comments
+        the whole block. On a document with no comments yet this also creates the
+        comments part and the ``CommentText``/``CommentReference`` styles. ``date``
+        (ISO-8601) is written only when provided, keeping output deterministic by
+        default.
+
+        The created definition anchor (kind ``cmt``) and its paragraph anchors (kind
+        ``p``, scope ``cmt``) come back in ``EditResult.created``, so the comment can
+        immediately be edited with :meth:`update_comment` or removed with
+        :meth:`remove_comment`.
+
+        Body paragraphs only (Word has no comments-on-comments); a non-body anchor
+        fails with ``ANCHOR_WRONG_KIND``, a zero-length span with ``EMPTY_COMMENT_SPAN``.
+        """
+        args: dict[str, Any] = {
+            "anchorId": anchor_id,
+            "author": author,
+            "markdown": markdown,
+        }
+        if span is not None:
+            args["span"] = {"start": span.start, "length": span.length}
+        if initials is not None:
+            args["initials"] = initials
+        if date is not None:
+            args["date"] = date
+        return EditResult._from_wire(self._call("add_comment", args))
+
+    def update_comment(self, comment_anchor_id: str, markdown: str) -> EditResult:
+        """Replace a comment's body text, addressed by its definition anchor (kind
+        ``cmt``); the comment's author/initials/date are preserved, as is the last
+        paragraph's ``w14:paraId`` (Word's reply-threading key)."""
+        return EditResult._from_wire(
+            self._call(
+                "update_comment",
+                {"anchorId": comment_anchor_id, "markdown": markdown},
+            )
+        )
+
+    def add_comment_reply(
+        self,
+        parent_comment_anchor_id: str,
+        author: str,
+        markdown: str,
+        initials: str | None = None,
+        date: str | None = None,
+    ) -> EditResult:
+        """Add a native Word reply that shares the parent comment's document anchor.
+
+        The reply is linked through ``w15:paraIdParent``; flat parents are upgraded with
+        find-or-created ``commentsExtended.xml`` and ``commentsIds.xml`` metadata. The new
+        comment definition and paragraph anchors are returned in ``EditResult.created``.
+        """
+        args: dict[str, Any] = {
+            "parentAnchorId": parent_comment_anchor_id,
+            "author": author,
+            "markdown": markdown,
+        }
+        if initials is not None:
+            args["initials"] = initials
+        if date is not None:
+            args["date"] = date
+        return EditResult._from_wire(self._call("add_comment_reply", args))
+
+    def set_comment_resolved(
+        self, comment_anchor_id: str, resolved: bool = True
+    ) -> EditResult:
+        """Resolve a native comment, or reopen it with ``resolved=False``.
+
+        A flat comment is upgraded with Word's paraId-keyed extension metadata. The
+        operation, including first-time part creation, is undoable.
+        """
+        return EditResult._from_wire(
+            self._call(
+                "set_comment_resolved",
+                {"anchorId": comment_anchor_id, "resolved": resolved},
+            )
+        )
+
+    def remove_comment(self, comment_anchor_id: str) -> EditResult:
+        """Remove a comment: the definition, its body marker triple everywhere in the
+        package, and any ``commentsExtended``/``commentsIds`` threading entries keyed
+        by it."""
+        return EditResult._from_wire(
+            self._call("remove_comment", {"anchorId": comment_anchor_id})
+        )
+
+    def list_comments(self) -> tuple[CommentListEntry, ...]:
+        """The document's native Word comments in comments-part order."""
+        result = self._call("list_comments", {})
+        return tuple(CommentListEntry._from_wire(c) for c in result)
+
+    # -- Tracked revisions (issue #318) -----------------------------------
+
+    def list_revisions(self) -> tuple[RevisionListEntry, ...]:
+        """Markup-native tracked-revision listing, in document order across body,
+        headers, footers, footnotes, and endnotes. Ids are stable while the underlying
+        markup exists and address ``accept_revision``/``reject_revision``;
+        authors/dates are the markup's own (no accept/reject re-diff)."""
+        result = self._call("list_revisions", {})
+        return tuple(RevisionListEntry._from_wire(r) for r in result)
+
+    def accept_revision(self, revision_id: str) -> EditResult:
+        """Accept ONE revision by the id ``list_revisions`` reported — insertions keep
+        their content, deletions are carried out, a move materializes at its
+        destination, a format change keeps the new properties. Undoable."""
+        return EditResult._from_wire(
+            self._call("accept_revision", {"revisionId": revision_id})
+        )
+
+    def reject_revision(self, revision_id: str) -> EditResult:
+        """Reject ONE revision by id — the inverse of ``accept_revision``: insertions
+        are removed, deleted content is restored, a move stays at its source, a format
+        change restores the stored old properties. Undoable."""
+        return EditResult._from_wire(
+            self._call("reject_revision", {"revisionId": revision_id})
+        )
+
     # -- Tier C: formatting -----------------------------------------------
 
     def apply_format(
@@ -1033,6 +1238,32 @@ class DocxSession:
             )
         )
 
+    def set_paragraph_format(
+        self, anchor_id: str, op: ParagraphFormatOp
+    ) -> EditResult:
+        """Apply paragraph-level formatting to the paragraph at ``anchor_id``: alignment
+        (``w:jc``), left-indent delta in twips (``w:ind/@w:left``, clamped at 0), first-line/
+        hanging indent (``w:ind/@w:firstLine``/``@w:hanging`` — one either/or slot; setting one
+        removes the other), before/after spacing (``w:spacing/@w:before``/``@w:after``), line
+        spacing (``w:spacing/@w:line`` + ``@w:lineRule``), page-break-before
+        (``w:pageBreakBefore``), and top/bottom paragraph borders (``w:pBdr``).
+
+        Every field on ``op`` is tri-state: ``None`` leaves that property unchanged. All
+        indent/spacing values are absolute twips (1440 = 1 inch; 20 = 1pt) except
+        ``line_spacing`` under the default ``AUTO`` rule, which is in 240ths of a line
+        (240 = single, 360 = 1.5x, 480 = double). Setting
+        ``op.top_border``/``op.bottom_border`` adds or replaces that border edge;
+        ``op.clear_borders=True`` removes the whole ``w:pBdr`` before either is applied in the
+        same call. An (often empty) paragraph with only a bottom border is what an S-1-style
+        horizontal rule is.
+        """
+        return EditResult._from_wire(
+            self._call(
+                "set_paragraph_format",
+                {"anchorId": anchor_id, "op": op.to_wire()},
+            )
+        )
+
     def set_list_level(self, anchor_id: str, level_delta: int) -> EditResult:
         return EditResult._from_wire(
             self._call(
@@ -1044,6 +1275,61 @@ class DocxSession:
     def remove_list_membership(self, anchor_id: str) -> EditResult:
         return EditResult._from_wire(
             self._call("remove_list_membership", {"anchorId": anchor_id})
+        )
+
+    def apply_list_format(
+        self, anchor_id: str, list_format: ListFormat
+    ) -> EditResult:
+        """Make the paragraph a bullet/numbered list item (synthesizing a reusable numbering
+        definition if needed), or strip list membership with ``ListFormat.NONE``. Unlike
+        :meth:`set_list_level` / :meth:`remove_list_membership` this PROMOTES a plain
+        paragraph."""
+        return EditResult._from_wire(
+            self._call(
+                "apply_list_format",
+                {"anchorId": anchor_id, "listFormat": list_format.value},
+            )
+        )
+
+    def apply_list_format_range(
+        self, first_anchor_id: str, last_anchor_id: str, list_format: ListFormat
+    ) -> EditResult:
+        """:meth:`apply_list_format` across the contiguous sibling run from
+        ``first_anchor_id`` to ``last_anchor_id`` INCLUSIVE (either document order). Every
+        member shares ONE ``w:num`` instance so the numbering sequence stays intact, and the
+        whole range is a single undo step."""
+        return EditResult._from_wire(
+            self._call(
+                "apply_list_format_range",
+                {
+                    "firstAnchorId": first_anchor_id,
+                    "lastAnchorId": last_anchor_id,
+                    "listFormat": list_format.value,
+                },
+            )
+        )
+
+    def set_list_start_override(self, anchor_id: str, value: int) -> EditResult:
+        """Restart the anchored list item's numbering at ``value`` — Word's *Set Numbering
+        Value…* (issue #314). Writes a ``w:lvlOverride/w:startOverride`` on a dedicated
+        ``w:num`` instance and repoints the anchored item plus every following member of its
+        sequence, so a mid-list restart splits the sequence exactly like Word (earlier items
+        keep their numbers, the tail continues from ``value``). A negative ``value`` fails
+        with ``EditErrorCode.INVALID_LIST_START_VALUE``."""
+        return EditResult._from_wire(
+            self._call(
+                "set_list_start_override",
+                {"anchorId": anchor_id, "value": value},
+            )
+        )
+
+    def clear_list_start_override(self, anchor_id: str) -> EditResult:
+        """Remove the numbering restart from the anchored item's whole sequence (the inverse
+        of :meth:`set_list_start_override`); the sequence reverts to the numbering
+        definition's own start. A sequence with no override at the item's level is a
+        successful no-op that consumes no undo history."""
+        return EditResult._from_wire(
+            self._call("clear_list_start_override", {"anchorId": anchor_id})
         )
 
     # -- Tier D: tables ---------------------------------------------------

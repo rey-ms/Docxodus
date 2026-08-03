@@ -1752,6 +1752,272 @@ public class DocxSessionTests
     }
 
     [Fact]
+    public void DS340_ApplyListFormat_LowerRoman_MembershipAndLabel()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var p = s.Project().AnchorIndex.Keys.First(k => k.StartsWith("p:"));
+        var r = s.ApplyListFormat(p, ListFormat.LowerRoman);
+        Assert.True(r.Success, r.Error?.Message);
+        var lm = s.GetListMembership(r.Modified[0].Id);
+        Assert.NotNull(lm);
+        Assert.Equal(NumberFormat.LowerRoman, lm!.Format);
+        Assert.Equal("i.", lm.GeneratedLabel);
+    }
+
+    [Fact]
+    public void DS341_ApplyListFormat_DecimalParenthesis_LabelAndLvlText()
+    {
+        // Parenthesization is a w:lvlText concern, not a w:numFmt one — membership reports the
+        // underlying Decimal while the rendered label carries the parens.
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var p = s.Project().AnchorIndex.Keys.First(k => k.StartsWith("p:"));
+        var r = s.ApplyListFormat(p, ListFormat.DecimalParenthesis);
+        Assert.True(r.Success, r.Error?.Message);
+        var lm = s.GetListMembership(r.Modified[0].Id);
+        Assert.Equal(NumberFormat.Decimal, lm!.Format);
+        Assert.Equal("(1)", lm.GeneratedLabel);
+
+        // The synthesized abstractNum writes "(%1)" at level 0 and persists across save.
+        using var ms = new MemoryStream(s.Save());
+        using var doc = WordprocessingDocument.Open(ms, false);
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var numbering = System.Xml.Linq.XDocument.Load(
+            doc.MainDocumentPart!.NumberingDefinitionsPart!.GetStream()).Root!;
+        Assert.Contains(numbering.Descendants(w + "lvlText"),
+            e => (string?)e.Attribute(w + "val") == "(%1)");
+    }
+
+    [Fact]
+    public void DS342_ApplyListFormatRange_SharedNumInstance()
+    {
+        // Converting a 3-paragraph run takes ONE call, and — unlike three per-item calls that
+        // happen to reuse the same definition by luck — the contract guarantees a single shared
+        // w:num instance so the sequence numbers 1./2./3. stay intact.
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var ps = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("p:")).ToList();
+        var third = s.InsertParagraph(ps[1], Position.After, "Third paragraph.").Created[0].Id;
+
+        var r = s.ApplyListFormatRange(ps[0], third, ListFormat.Decimal);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal(3, r.Modified.Count);
+        Assert.All(r.Modified, a => Assert.StartsWith("li:", a.Id));
+
+        var memberships = r.Modified.Select(a => s.GetListMembership(a.Id)!).ToList();
+        Assert.Single(memberships.Select(m => m.NumId).Distinct());
+        Assert.Equal(new[] { "1.", "2.", "3." },
+            memberships.Select(m => m.GeneratedLabel).ToArray());
+    }
+
+    [Fact]
+    public void DS343_ApplyListFormatRange_ReversedAnchors_Normalize()
+    {
+        // (last, first) is accepted and means the same range.
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var ps = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("p:")).ToList();
+        var r = s.ApplyListFormatRange(ps[1], ps[0], ListFormat.LowerLetter);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal(2, r.Modified.Count);
+        Assert.All(r.Modified, a => Assert.StartsWith("li:", a.Id));
+    }
+
+    [Fact]
+    public void DS344_ApplyListFormatRange_None_StripsMembership()
+    {
+        using var s = new DocxSession(BuildDS002_BulletedList());
+        var lis = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("li:")).ToList();
+        Assert.Equal(3, lis.Count);
+        var r = s.ApplyListFormatRange(lis[0], lis[2], ListFormat.None);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal(3, r.Modified.Count);
+        Assert.All(r.Modified, a => Assert.StartsWith("p:", a.Id));
+        Assert.Null(s.GetListMembership(r.Modified[0].Id));
+    }
+
+    [Fact]
+    public void DS345_ApplyListFormatRange_CrossPart_Fails()
+    {
+        // A body paragraph and a header paragraph can never form a contiguous sibling run.
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var ps = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("p:")).ToList();
+        var hdrP = s.SetHeaderText(ps[0], HeaderFooterKind.Default, "Running header")
+            .Created.First(a => a.Kind == "p").Id;
+        var r = s.ApplyListFormatRange(ps[1], hdrP, ListFormat.Decimal);
+        Assert.False(r.Success);
+        Assert.Equal(EditErrorCode.AnchorsNotAdjacent, r.Error!.Code);
+    }
+
+    [Fact]
+    public void DS346_ApplyListFormatRange_SingleUndoStep()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var ps = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("p:")).ToList();
+        var r = s.ApplyListFormatRange(ps[0], ps[1], ListFormat.LowerLetterParenthesis);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal("(a)", s.GetListMembership(r.Modified[0].Id)!.GeneratedLabel);
+
+        Assert.True(s.Undo());
+        Assert.DoesNotContain(s.Project().AnchorIndex.Keys, k => k.StartsWith("li:"));
+    }
+
+    [Fact]
+    public void DS347_ParseListFormat_WireTokens()
+    {
+        Assert.Equal(ListFormat.LowerRoman, Docxodus.Internal.DocxSessionJson.ParseListFormat("lowerRoman"));
+        Assert.Equal(ListFormat.DecimalParenthesis, Docxodus.Internal.DocxSessionJson.ParseListFormat("decimalParenthesis"));
+        Assert.Equal(ListFormat.UpperRomanParenthesis, Docxodus.Internal.DocxSessionJson.ParseListFormat("upperRomanParenthesis"));
+        Assert.Equal(ListFormat.UpperLetter, Docxodus.Internal.DocxSessionJson.ParseListFormat("UPPERLETTER")); // case-insensitive
+        Assert.Equal(ListFormat.None, Docxodus.Internal.DocxSessionJson.ParseListFormat("wingding")); // lenient fallback
+    }
+
+    // ─── SetListStartOverride / ClearListStartOverride (issue #314) ─────────
+
+    /// <summary>Build a session over a 3-item decimal list (labels 1./2./3.) and return the
+    /// three li anchor ids in document order.</summary>
+    private static (DocxSession Session, List<string> Items) BuildThreeItemDecimalList()
+    {
+        var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var ps = s.Project().AnchorIndex.Keys.Where(k => k.StartsWith("p:")).ToList();
+        var third = s.InsertParagraph(ps[1], Position.After, "Third paragraph.").Created[0].Id;
+        var r = s.ApplyListFormatRange(ps[0], third, ListFormat.Decimal);
+        Assert.True(r.Success, r.Error?.Message);
+        return (s, r.Modified.Select(a => a.Id).ToList());
+    }
+
+    [Fact]
+    public void DS350_SetListStartOverride_FirstItem_RestartsVisibleNumbers()
+    {
+        // Word's "Set Numbering Value… → Set value to 5" on the first item: the whole
+        // sequence renders 5./6./7. — checked through the same ListItemRetriever numbering
+        // engine the HTML converter uses, so the VISIBLE numbers restart, not just the XML.
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        var r = s.SetListStartOverride(lis[0], 5);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal(3, r.Modified.Count); // the whole sequence repointed
+
+        var memberships = lis.Select(a => s.GetListMembership(a)!).ToList();
+        Assert.Equal(new[] { "5.", "6.", "7." },
+            memberships.Select(m => m.GeneratedLabel).ToArray());
+        Assert.Equal(5, memberships[0].StartOverride);
+        Assert.Single(memberships.Select(m => m.NumId).Distinct()); // still ONE sequence
+    }
+
+    [Fact]
+    public void DS351_SetListStartOverride_MidList_SplitsLikeWord()
+    {
+        // Restarting item 2 at 10 splits the sequence the way Word does: item 1 keeps its
+        // number on the old w:num, items 2-3 move to a dedicated w:num carrying the override.
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        var r = s.SetListStartOverride(lis[1], 10);
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Equal(2, r.Modified.Count); // anchored item + the tail, not the head
+
+        var memberships = lis.Select(a => s.GetListMembership(a)!).ToList();
+        Assert.Equal(new[] { "1.", "10.", "11." },
+            memberships.Select(m => m.GeneratedLabel).ToArray());
+        Assert.NotEqual(memberships[0].NumId, memberships[1].NumId); // dedicated instance
+        Assert.Equal(memberships[1].NumId, memberships[2].NumId);    // tail continues from it
+        Assert.Null(memberships[0].StartOverride);
+        Assert.Equal(10, memberships[1].StartOverride);
+    }
+
+    [Fact]
+    public void DS352_ClearListStartOverride_RestoresSequence()
+    {
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        Assert.True(s.SetListStartOverride(lis[0], 5).Success);
+
+        var r = s.ClearListStartOverride(lis[1]); // any member addresses the sequence
+        Assert.True(r.Success, r.Error?.Message);
+        var memberships = lis.Select(a => s.GetListMembership(a)!).ToList();
+        Assert.Equal(new[] { "1.", "2.", "3." },
+            memberships.Select(m => m.GeneratedLabel).ToArray());
+        Assert.All(memberships, m => Assert.Null(m.StartOverride));
+    }
+
+    [Fact]
+    public void DS353_SetListStartOverride_InvalidTargets()
+    {
+        // w:startOverride/@w:val is a non-negative decimal; and only a list item can restart.
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        var neg = s.SetListStartOverride(lis[0], -1);
+        Assert.False(neg.Success);
+        Assert.Equal(EditErrorCode.InvalidListStartValue, neg.Error!.Code);
+
+        var plain = s.InsertParagraph(lis[2], Position.After, "Not a list item.").Created[0].Id;
+        var wrongKind = s.SetListStartOverride(plain, 5);
+        Assert.False(wrongKind.Success);
+        Assert.Equal(EditErrorCode.AnchorWrongKind, wrongKind.Error!.Code);
+    }
+
+    [Fact]
+    public void DS354_SetListStartOverride_UndoRedo()
+    {
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        Assert.True(s.SetListStartOverride(lis[0], 5).Success);
+        Assert.Equal("5.", s.GetListMembership(lis[0])!.GeneratedLabel);
+
+        // Undo restores the paragraphs' w:numPr (the cloned w:num strands unreferenced —
+        // the numbering part is additive-only, by design). GeneratedLabel is an enrichment
+        // product, so force a full Project() after undo/redo — FindAnchor otherwise serves
+        // the cheap index-only entries, whose AutoNumberPrefix is always null.
+        Assert.True(s.Undo());
+        s.Project();
+        Assert.Equal(new[] { "1.", "2.", "3." },
+            lis.Select(a => s.GetListMembership(a)!.GeneratedLabel).ToArray());
+
+        Assert.True(s.Redo());
+        s.Project();
+        Assert.Equal(new[] { "5.", "6.", "7." },
+            lis.Select(a => s.GetListMembership(a)!.GeneratedLabel).ToArray());
+    }
+
+    [Fact]
+    public void DS355_SetListStartOverride_RoundTrips()
+    {
+        // The override survives save + reopen, and the saved numbering.xml carries the
+        // native w:lvlOverride/w:startOverride markup Word's dialog writes.
+        var (s, lis) = BuildThreeItemDecimalList();
+        byte[] saved;
+        using (s)
+        {
+            Assert.True(s.SetListStartOverride(lis[0], 5).Success);
+            saved = s.Save();
+        }
+
+        using var s2 = new DocxSession(saved);
+        var labels = s2.Project().AnchorIndex.Keys.Where(k => k.StartsWith("li:"))
+            .Select(a => s2.GetListMembership(a)!.GeneratedLabel).ToArray();
+        Assert.Equal(new[] { "5.", "6.", "7." }, labels);
+
+        using var ms = new MemoryStream(saved);
+        using var doc = WordprocessingDocument.Open(ms, false);
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var numbering = System.Xml.Linq.XDocument.Load(
+            doc.MainDocumentPart!.NumberingDefinitionsPart!.GetStream()).Root!;
+        Assert.Contains(numbering.Descendants(w + "startOverride"),
+            e => (string?)e.Attribute(w + "val") == "5");
+    }
+
+    [Fact]
+    public void DS356_ClearListStartOverride_NoOverride_IsUndoFreeNoOp()
+    {
+        // Clearing a sequence that has no restart succeeds without consuming undo history:
+        // the next Undo must roll back the list conversion itself, not a phantom clear.
+        var (s, lis) = BuildThreeItemDecimalList();
+        using var _ = s;
+        var r = s.ClearListStartOverride(lis[0]);
+        Assert.True(r.Success, r.Error?.Message);
+
+        Assert.True(s.Undo());
+        Assert.DoesNotContain(s.Project().AnchorIndex.Keys, k => k.StartsWith("li:"));
+    }
+
+    [Fact]
     public void DS054_SetListLevelIndent()
     {
         using var s = new DocxSession(BuildDS002_BulletedList());
@@ -1811,6 +2077,84 @@ public class DocxSessionTests
         var r = s.RemoveListMembership(firstLi);
         Assert.True(r.Success, r.Error?.Message);
         Assert.Contains(r.Modified, a => a.Kind == "p");
+    }
+
+    [Fact]
+    public void DS055b_RemoveListMembership_OverridesStyleInheritedNumbering()
+    {
+        using var s = new DocxSession(BuildStyleListSingleLevel());
+        var firstLi = s.Project().AnchorIndex.Keys.First(k => k.StartsWith("li:"));
+
+        var r = s.RemoveListMembership(firstLi);
+
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Contains(r.Modified, a => a.Kind == "p");
+        using var ms = new MemoryStream(s.Save());
+        using var doc = WordprocessingDocument.Open(ms, false);
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var firstP = doc.MainDocumentPart!.GetXDocument().Root!.Descendants(w + "p").First();
+        Assert.Equal("0", (string?)firstP.Element(w + "pPr")?.Element(w + "numPr")?
+            .Element(w + "numId")?.Attribute(w + "val"));
+    }
+
+    [Fact]
+    public void DS055c_RemoveListMembership_AcceptsNumberedHeadingAnchor()
+    {
+        using var s = new DocxSession(BuildNumberedHeadingDoc("Numbered heading"));
+        var heading = s.Project().AnchorIndex.Keys.First(k => k.StartsWith("h:"));
+
+        var r = s.RemoveListMembership(heading);
+
+        Assert.True(r.Success, r.Error?.Message);
+        Assert.Contains(r.Modified, a => a.Kind == "h");
+        using var ms = new MemoryStream(s.Save());
+        using var doc = WordprocessingDocument.Open(ms, false);
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var firstP = doc.MainDocumentPart!.GetXDocument().Root!.Descendants(w + "p").First();
+        Assert.Null(firstP.Element(w + "pPr")?.Element(w + "numPr"));
+    }
+
+    [Fact]
+    public void DS055d_RemoveListMembership_DirectNumberingStillOverridesNumberedStyle()
+    {
+        var source = BuildStyleListSingleLevel();
+        using var editable = new MemoryStream();
+        editable.Write(source);
+        editable.Position = 0;
+        using (var doc = WordprocessingDocument.Open(editable, true))
+        {
+            var first = doc.MainDocumentPart!.Document.Body!.Elements<Paragraph>().First();
+            first.ParagraphProperties!.NumberingProperties = new NumberingProperties(
+                new NumberingLevelReference { Val = 0 },
+                new NumberingId { Val = 1 });
+        }
+
+        using var s = new DocxSession(editable.ToArray());
+        var firstLi = s.Project().AnchorIndex.Keys.First(k => k.StartsWith("li:"));
+        var result = s.RemoveListMembership(firstLi);
+
+        Assert.True(result.Success, result.Error?.Message);
+        using var saved = new MemoryStream(s.Save());
+        using var verify = WordprocessingDocument.Open(saved, false);
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var firstP = verify.MainDocumentPart!.GetXDocument().Root!.Descendants(w + "p").First();
+        Assert.Equal("0", (string?)firstP.Element(w + "pPr")?.Element(w + "numPr")?
+            .Element(w + "numId")?.Attribute(w + "val"));
+    }
+
+    [Fact]
+    public void DS056_MarkdownHeading_ExplicitlySuppressesStyleNumbering()
+    {
+        var parsed = Docxodus.Internal.MarkdownPayloadParser.Parse("## Unnumbered heading");
+        Assert.True(parsed.Success, parsed.Error?.Message);
+
+        var paragraph = DocxSession.BuildParagraphFromParsedBlock(Assert.Single(parsed.Blocks));
+
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var numPr = paragraph.Element(w + "pPr")?.Element(w + "numPr");
+        Assert.NotNull(numPr);
+        Assert.Equal("0", (string?)numPr!.Element(w + "numId")?.Attribute(w + "val"));
+        Assert.Equal("0", (string?)numPr.Element(w + "ilvl")?.Attribute(w + "val"));
     }
 
     // ─── Phase 6: cell content + tracked-change mode ─────────────────────
@@ -5131,5 +5475,623 @@ public class DocxSessionTests
         var bad = s.EnsureHeaderFooterVisible(hdrAnchor, HeaderFooterKind.First);
         Assert.False(bad.Success);
         Assert.Equal(EditErrorCode.AnchorWrongKind, bad.Error!.Code);
+    }
+
+    // ─── Page-number formatting: w:pgNumType + field switches (issue #277) ─────
+    //
+    // Two distinct layers, deliberately kept independent. SetPageNumbering writes the SECTION's
+    // w:pgNumType (Word's "Format Page Numbers…" dialog: restart-at + number format), which is what
+    // a plain PAGE field renders through. InsertPageNumberField's optional format writes the field's
+    // OWN `\*` general-formatting switch, which overrides the section for that one field.
+
+    private static PageNumberType? PgNumTypeOf(byte[] bytes)
+    {
+        using var ms = new MemoryStream(bytes);
+        using var d = WordprocessingDocument.Open(ms, false);
+        return LastSectPr(d).Elements<PageNumberType>().SingleOrDefault();
+    }
+
+    private static List<string> LastSectPrChildNames(byte[] bytes)
+    {
+        using var ms = new MemoryStream(bytes);
+        using var d = WordprocessingDocument.Open(ms, false);
+        return LastSectPr(d).ChildElements.Select(e => e.LocalName).ToList();
+    }
+
+    private static List<string> SchemaErrorsOfMainPart(byte[] bytes)
+    {
+        using var ms = new MemoryStream(bytes);
+        using var d = WordprocessingDocument.Open(ms, false);
+        return new DocumentFormat.OpenXml.Validation.OpenXmlValidator(FileFormatVersions.Office2019)
+            .Validate(d.MainDocumentPart!)
+            .Where(e => e.ErrorType == DocumentFormat.OpenXml.Validation.ValidationErrorType.Schema)
+            .Select(e => e.Description)
+            .ToList();
+    }
+
+    [Fact]
+    public void DS317_SetPageNumbering_WritesStartAndFormat()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+
+        var r = s.SetPageNumbering(body,
+            new PageNumberingOp { Start = 1, Format = NumberFormat.LowerRoman });
+        Assert.True(r.Success, r.Error?.Message);
+
+        var pg = PgNumTypeOf(s.Save());
+        Assert.NotNull(pg);
+        Assert.Equal(1, pg!.Start!.Value);
+        Assert.Equal(NumberFormatValues.LowerRoman, pg.Format!.Value);
+        Assert.Empty(SchemaErrorsOfMainPart(s.Save()));
+    }
+
+    [Fact]
+    public void DS318_SetPageNumbering_NullFieldsLeaveExistingValuesUnchanged()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+
+        Assert.True(s.SetPageNumbering(body,
+            new PageNumberingOp { Start = 5, Format = NumberFormat.UpperRoman }).Success);
+        // Format-only follow-up must not disturb the start value, and vice versa.
+        Assert.True(s.SetPageNumbering(body, new PageNumberingOp { Format = NumberFormat.Decimal }).Success);
+
+        var pg = PgNumTypeOf(s.Save())!;
+        Assert.Equal(5, pg.Start!.Value);
+        Assert.Equal(NumberFormatValues.Decimal, pg.Format!.Value);
+
+        Assert.True(s.SetPageNumbering(body, new PageNumberingOp { Start = 9 }).Success);
+        pg = PgNumTypeOf(s.Save())!;
+        Assert.Equal(9, pg.Start!.Value);
+        Assert.Equal(NumberFormatValues.Decimal, pg.Format!.Value);
+    }
+
+    [Fact]
+    public void DS319_SetPageNumbering_LandsInItsCtSectPrSchemaSlot()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+
+        // titlePg sorts AFTER pgNumType, headerReference BEFORE both — write them in the order that
+        // would corrupt a naive append, then assert the schema sequence anyway.
+        Assert.True(s.SetHeaderText(body, HeaderFooterKind.First, "First page header").Success);
+        Assert.True(s.SetPageNumbering(body, new PageNumberingOp { Start = 1 }).Success);
+
+        var names = LastSectPrChildNames(s.Save());
+        Assert.True(names.IndexOf("headerReference") < names.IndexOf("pgSz"),
+            $"headerReference out of slot: [{string.Join(", ", names)}]");
+        Assert.True(names.IndexOf("pgMar") < names.IndexOf("pgNumType"),
+            $"pgNumType out of slot: [{string.Join(", ", names)}]");
+        Assert.True(names.IndexOf("pgNumType") < names.IndexOf("titlePg"),
+            $"pgNumType out of slot: [{string.Join(", ", names)}]");
+        Assert.Empty(SchemaErrorsOfMainPart(s.Save()));
+    }
+
+    /// <summary>Like <see cref="BuildDocWithTrailingSection"/> but the trailing sectPr already
+    /// carries chapter-numbering attributes this surface never writes — the fixture that proves
+    /// ClearPageNumbering narrows to w:start/w:fmt instead of dropping the whole element.</summary>
+    private static byte[] BuildDocWithChapterPageNumbering()
+    {
+        // A resizable stream — WordprocessingDocument.Open(.., isEditable: true) cannot grow a
+        // MemoryStream constructed over a fixed byte[].
+        using var ms = new MemoryStream();
+        ms.Write(BuildDocWithTrailingSection());
+        using (var d = WordprocessingDocument.Open(ms, true))
+        {
+            LastSectPr(d).AppendChild(new PageNumberType
+            {
+                ChapterStyle = 1,
+                ChapterSeparator = ChapterSeparatorValues.Hyphen,
+            });
+            d.MainDocumentPart!.Document.Save();
+        }
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void DS320_ClearPageNumbering_DropsStartAndFormatButKeepsChapterAttributes()
+    {
+        using var s = new DocxSession(BuildDocWithChapterPageNumbering());
+        var body = FirstBodyPara(s);
+        Assert.True(s.SetPageNumbering(body,
+            new PageNumberingOp { Start = 3, Format = NumberFormat.LowerLetter }).Success);
+
+        // The chapter attributes must survive the clear — clearing page numbering is not licence to
+        // discard the rest of the element.
+        Assert.True(s.ClearPageNumbering(body).Success);
+        var pg = PgNumTypeOf(s.Save());
+        Assert.NotNull(pg);
+        Assert.Null(pg!.Start);
+        Assert.Null(pg.Format);
+        Assert.NotNull(pg.ChapterStyle);
+    }
+
+    [Fact]
+    public void DS321_ClearPageNumbering_RemovesTheElementWhenNothingIsLeft()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+        Assert.True(s.SetPageNumbering(body, new PageNumberingOp { Start = 2 }).Success);
+        Assert.NotNull(PgNumTypeOf(s.Save()));
+
+        Assert.True(s.ClearPageNumbering(body).Success);
+        Assert.Null(PgNumTypeOf(s.Save()));
+        Assert.Empty(SchemaErrorsOfMainPart(s.Save()));
+    }
+
+    [Fact]
+    public void DS322_GetSectionInfo_ReadsBackPageNumbering()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+
+        // Absent w:pgNumType reads back as "not set" — not as a fabricated decimal/1 default.
+        var before = s.GetSectionInfo(body)!;
+        Assert.Null(before.PageNumberStart);
+        Assert.Null(before.PageNumberFormat);
+
+        Assert.True(s.SetPageNumbering(body,
+            new PageNumberingOp { Start = 7, Format = NumberFormat.UpperLetter }).Success);
+
+        var after = s.GetSectionInfo(body)!;
+        Assert.Equal(7, after.PageNumberStart);
+        Assert.Equal(NumberFormat.UpperLetter, after.PageNumberFormat);
+    }
+
+    [Theory]
+    [InlineData(NumberFormat.LowerRoman, "roman", "i")]
+    [InlineData(NumberFormat.UpperRoman, "ROMAN", "I")]
+    [InlineData(NumberFormat.LowerLetter, "alphabetic", "a")]
+    [InlineData(NumberFormat.UpperLetter, "ALPHABETIC", "A")]
+    [InlineData(NumberFormat.Decimal, "Arabic", "1")]
+    public void DS323_InsertPageNumberField_AppendsGeneralFormattingSwitch(
+        NumberFormat format, string expectedSwitch, string expectedCachedResult)
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+        var footer = s.SetFooterText(body, HeaderFooterKind.Default, "").Created[0].Id;
+
+        var r = s.InsertPageNumberField(footer, PageNumberField.CurrentPage, format);
+        Assert.True(r.Success, r.Error?.Message);
+
+        var fx = FirstFooterXml(s.Save());
+        Assert.Contains($@" PAGE \* {expectedSwitch} ", fx);
+        // The cached result is what every renderer that does not recompute fields shows, so it must
+        // agree with the switch rather than always saying "1".
+        Assert.Contains($"<w:t>{expectedCachedResult}</w:t>", fx);
+        Assert.Empty(SchemaErrorsOfMainPart(s.Save()));
+    }
+
+    [Fact]
+    public void DS324_InsertPageNumberField_WithoutFormat_EmitsThePlainFieldUnchanged()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+        var footer = s.SetFooterText(body, HeaderFooterKind.Default, "").Created[0].Id;
+
+        Assert.True(s.InsertPageNumberField(footer, PageNumberField.CurrentPage).Success);
+
+        var fx = FirstFooterXml(s.Save());
+        Assert.Contains(" PAGE ", fx);
+        Assert.DoesNotContain(@"\*", fx);
+        Assert.Contains("<w:t>1</w:t>", fx);
+    }
+
+    [Fact]
+    public void DS325_InsertPageNumberField_TotalPagesTakesTheSwitchToo()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+        var footer = s.SetFooterText(body, HeaderFooterKind.Default, "").Created[0].Id;
+
+        Assert.True(s.InsertPageNumberField(footer, PageNumberField.TotalPages, NumberFormat.UpperRoman).Success);
+        Assert.Contains(@" NUMPAGES \* ROMAN ", FirstFooterXml(s.Save()));
+    }
+
+    [Fact]
+    public void DS326_PageNumbering_RejectsValuesThatArentPageNumbers()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+        var footer = s.SetFooterText(body, HeaderFooterKind.Default, "").Created[0].Id;
+
+        // Bullet is a valid w:numFmt for a LIST but meaningless as a page number, and there is no
+        // `\* bullet` field switch — it must fail loudly rather than silently degrade to decimal.
+        var a = s.SetPageNumbering(body, new PageNumberingOp { Format = NumberFormat.Bullet });
+        Assert.False(a.Success);
+        Assert.Equal(EditErrorCode.InvalidPageNumbering, a.Error!.Code);
+
+        var b = s.InsertPageNumberField(footer, PageNumberField.CurrentPage, NumberFormat.Bullet);
+        Assert.False(b.Success);
+        Assert.Equal(EditErrorCode.InvalidPageNumbering, b.Error!.Code);
+
+        var c = s.SetPageNumbering(body, new PageNumberingOp { Start = -1 });
+        Assert.False(c.Success);
+        Assert.Equal(EditErrorCode.InvalidPageNumbering, c.Error!.Code);
+
+        // Nothing was written by any of the rejected calls.
+        Assert.Null(PgNumTypeOf(s.Save()));
+        Assert.DoesNotContain("PAGE", FirstFooterXml(s.Save()));
+    }
+
+    [Fact]
+    public void DS327_SetPageNumbering_RejectsNonBodyAnchorAndSynthesizesMissingSection()
+    {
+        using var s = new DocxSession(BuildDocWithHeaderAndFooter());
+        var hdr = s.Project().AnchorIndex.Values
+            .First(t => t.Anchor.Scope.StartsWith("hdr", StringComparison.Ordinal)).Anchor.Id;
+        var bad = s.SetPageNumbering(hdr, new PageNumberingOp { Start = 1 });
+        Assert.False(bad.Success);
+        Assert.Equal(EditErrorCode.AnchorWrongKind, bad.Error!.Code);
+
+        // A body with no sectPr at all gets one synthesized, exactly as SetHeaderText does.
+        using var s2 = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var body = FirstBodyPara(s2);
+        Assert.True(s2.SetPageNumbering(body, new PageNumberingOp { Start = 1 }).Success);
+        Assert.NotNull(PgNumTypeOf(s2.Save()));
+        Assert.Empty(SchemaErrorsOfMainPart(s2.Save()));
+    }
+
+    [Fact]
+    public void DS328_PageNumbering_UndoRedoRoundTripsAndNoOpsDontConsumeHistory()
+    {
+        using var s = new DocxSession(BuildDocWithTrailingSection());
+        var body = FirstBodyPara(s);
+
+        Assert.True(s.SetPageNumbering(body,
+            new PageNumberingOp { Start = 4, Format = NumberFormat.LowerRoman }).Success);
+        Assert.True(s.Undo());
+        Assert.Null(PgNumTypeOf(s.Save()));
+        Assert.True(s.Redo());
+        Assert.Equal(4, PgNumTypeOf(s.Save())!.Start!.Value);
+
+        Assert.True(s.ClearPageNumbering(body).Success);
+        Assert.Null(PgNumTypeOf(s.Save()));
+        Assert.True(s.Undo());
+        Assert.Equal(4, PgNumTypeOf(s.Save())!.Start!.Value);
+
+        // A format dropdown re-applying the value already in effect — and a clear on a section that
+        // has no page numbering — must not push no-op snapshots into the bounded undo ring.
+        Assert.True(s.ReplaceText(body, "UNDO PROBE").Success);
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.True(s.SetPageNumbering(body,
+                new PageNumberingOp { Start = 4, Format = NumberFormat.LowerRoman }).Success);
+            Assert.True(s.SetPageNumbering(body, new PageNumberingOp()).Success);
+        }
+        Assert.True(s.Undo());
+        Assert.DoesNotContain("UNDO PROBE", s.Project().Markdown);
+
+        using var s2 = new DocxSession(BuildDocWithTrailingSection());
+        var body2 = FirstBodyPara(s2);
+        Assert.True(s2.ReplaceText(body2, "UNDO PROBE 2").Success);
+        for (int i = 0; i < 6; i++)
+            Assert.True(s2.ClearPageNumbering(body2).Success);
+        Assert.True(s2.Undo());
+        Assert.DoesNotContain("UNDO PROBE 2", s2.Project().Markdown);
+    }
+
+    // ─── Issue #304: mid-session tracked-changes mode switching ──────────
+
+    [Fact]
+    public void DS329_SetTrackedChanges_SwitchToTrackedMidSession()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        Assert.Equal(TrackedChangeMode.Accept, s.TrackedChanges);
+        Assert.Null(s.RevisionAuthor);
+
+        var anchor = s.Project().AnchorIndex.Keys.First();
+        var direct = s.ReplaceText(anchor, "Direct edit.");
+        Assert.True(direct.Success, direct.Error?.Message);
+
+        s.SetTrackedChanges(TrackedChangeMode.RenderInline);
+        Assert.Equal(TrackedChangeMode.RenderInline, s.TrackedChanges);
+
+        var tracked = s.ReplaceText(anchor, "Tracked edit.");
+        Assert.True(tracked.Success, tracked.Error?.Message);
+
+        var docXml = SaveDocXml(s);
+        Assert.Contains("w:ins", docXml);
+        Assert.Contains("w:del", docXml);
+        Assert.Contains("docxodus", docXml); // default author
+    }
+
+    [Fact]
+    public void DS330_SetRevisionAuthor_FlowsToMarkupAndResets()
+    {
+        var settings = new DocxSessionSettings { TrackedChanges = TrackedChangeMode.RenderInline };
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs(), settings);
+        var anchors = s.Project().AnchorIndex.Keys.Take(2).ToList();
+
+        s.SetRevisionAuthor("Reviewer A");
+        Assert.Equal("Reviewer A", s.RevisionAuthor);
+        var r1 = s.ReplaceText(anchors[0], "First tracked.");
+        Assert.True(r1.Success, r1.Error?.Message);
+
+        s.SetRevisionAuthor(null);
+        Assert.Null(s.RevisionAuthor);
+        var r2 = s.ReplaceText(anchors[1], "Second tracked.");
+        Assert.True(r2.Success, r2.Error?.Message);
+
+        var docXml = SaveDocXml(s);
+        Assert.Contains("Reviewer A", docXml);
+        Assert.Contains("docxodus", docXml); // post-reset default
+    }
+
+    [Fact]
+    public void DS331_SwitchBackToAccept_HistoryUntouched()
+    {
+        var settings = new DocxSessionSettings
+        {
+            TrackedChanges = TrackedChangeMode.RenderInline,
+            RevisionAuthor = "tracked-phase",
+        };
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs(), settings);
+        var anchors = s.Project().AnchorIndex.Keys.Take(2).ToList();
+
+        var tracked = s.ReplaceText(anchors[0], "Tracked edit.");
+        Assert.True(tracked.Success, tracked.Error?.Message);
+        int insCountAfterTracked = System.Text.RegularExpressions.Regex
+            .Matches(SaveDocXml(s), "<w:ins ").Count;
+        Assert.True(insCountAfterTracked > 0);
+
+        s.SetTrackedChanges(TrackedChangeMode.Accept);
+        var direct = s.ReplaceText(anchors[1], "Direct edit.");
+        Assert.True(direct.Success, direct.Error?.Message);
+
+        var docXml = SaveDocXml(s);
+        // The tracked-phase markup is still there, untouched…
+        Assert.Equal(insCountAfterTracked,
+            System.Text.RegularExpressions.Regex.Matches(docXml, "<w:ins ").Count);
+        // …and the direct edit landed without new tracking.
+        Assert.Contains("Direct edit.", docXml);
+    }
+
+    [Fact]
+    public void DS332_ModeSurvivesUndo()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+
+        s.SetTrackedChanges(TrackedChangeMode.RenderInline);
+        var r = s.ReplaceText(anchor, "Tracked edit.");
+        Assert.True(r.Success, r.Error?.Message);
+
+        Assert.True(s.Undo()); // restores document content only
+        Assert.Equal(TrackedChangeMode.RenderInline, s.TrackedChanges); // mode is session config
+
+        var r2 = s.ReplaceText(anchor, "Tracked again.");
+        Assert.True(r2.Success, r2.Error?.Message);
+        Assert.Contains("w:ins", SaveDocXml(s));
+    }
+
+    [Fact]
+    public void DS333_DeleteBlock_HonorsSwitchedMode()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+
+        s.SetTrackedChanges(TrackedChangeMode.RenderInline);
+        var r = s.DeleteBlock(anchor);
+        Assert.True(r.Success, r.Error?.Message);
+        // Tracked semantics: anchor stays live (Modified, not Removed) — mirrors DS062.
+        Assert.Empty(r.Removed);
+        Assert.Contains(r.Modified, a => a.Id == anchor);
+    }
+
+    [Fact]
+    public void DS334_Ops_SetTrackedChanges_RoundTrip()
+    {
+        int handle = Docxodus.Internal.DocxSessionOps.OpenSession(BuildDS001_SimpleTwoParagraphs(), null);
+        try
+        {
+            var initial = System.Text.Json.JsonDocument.Parse(
+                Docxodus.Internal.DocxSessionOps.GetTrackedChanges(handle)).RootElement;
+            Assert.Equal("accept", initial.GetProperty("trackedChanges").GetString());
+            Assert.Equal(System.Text.Json.JsonValueKind.Null,
+                initial.GetProperty("revisionAuthor").ValueKind);
+
+            Docxodus.Internal.DocxSessionOps.SetTrackedChanges(handle, TrackedChangeMode.RenderInline);
+            Docxodus.Internal.DocxSessionOps.SetRevisionAuthor(handle, "ops-agent");
+
+            var after = System.Text.Json.JsonDocument.Parse(
+                Docxodus.Internal.DocxSessionOps.GetTrackedChanges(handle)).RootElement;
+            Assert.Equal("render_inline", after.GetProperty("trackedChanges").GetString());
+            Assert.Equal("ops-agent", after.GetProperty("revisionAuthor").GetString());
+        }
+        finally
+        {
+            Docxodus.Internal.DocxSessionOps.CloseSession(handle);
+        }
+    }
+
+    // ─── SetParagraphFormat: first-line/hanging indent + spacing (issue #312) ─────
+
+    [Fact]
+    public void DS335_SetParagraphFormat_FirstLineIndent_And_Spacing()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+        var r = s.SetParagraphFormat(anchor, new ParagraphFormatOp
+        {
+            FirstLineIndent = 720,
+            SpacingBefore = 240,
+            SpacingAfter = 120,
+        });
+        Assert.True(r.Success, r.Error?.Message);
+        var xml = s.Raw.GetXml(anchor);
+        Assert.Contains("w:firstLine=\"720\"", xml);
+        Assert.Contains("w:before=\"240\"", xml);
+        Assert.Contains("w:after=\"120\"", xml);
+        // A second op touching only after preserves the earlier before.
+        var r2 = s.SetParagraphFormat(anchor, new ParagraphFormatOp { SpacingAfter = 60 });
+        Assert.True(r2.Success, r2.Error?.Message);
+        var xml2 = s.Raw.GetXml(anchor);
+        Assert.Contains("w:before=\"240\"", xml2);
+        Assert.Contains("w:after=\"60\"", xml2);
+    }
+
+    [Fact]
+    public void DS336_SetParagraphFormat_HangingIndent_EvictsFirstLine()
+    {
+        // w:firstLine and w:hanging are one either/or slot on w:ind — writing one must
+        // remove the other, or Word resolves the conflict itself (hanging wins) and the
+        // caller's firstLine silently does nothing.
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+        Assert.True(s.SetParagraphFormat(anchor, new ParagraphFormatOp { FirstLineIndent = 720 }).Success);
+        Assert.True(s.SetParagraphFormat(anchor, new ParagraphFormatOp { HangingIndent = 360 }).Success);
+        var xml = s.Raw.GetXml(anchor);
+        Assert.Contains("w:hanging=\"360\"", xml);
+        Assert.DoesNotContain("w:firstLine", xml);
+        // And back: firstLine evicts hanging.
+        Assert.True(s.SetParagraphFormat(anchor, new ParagraphFormatOp { FirstLineIndent = 240 }).Success);
+        var xml2 = s.Raw.GetXml(anchor);
+        Assert.Contains("w:firstLine=\"240\"", xml2);
+        Assert.DoesNotContain("w:hanging", xml2);
+    }
+
+    [Fact]
+    public void DS337_SetParagraphFormat_InvalidCombinations_Rejected()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+
+        var both = s.SetParagraphFormat(anchor, new ParagraphFormatOp { FirstLineIndent = 720, HangingIndent = 360 });
+        Assert.False(both.Success);
+        Assert.Equal(EditErrorCode.InvalidParagraphFormat, both.Error!.Code);
+
+        var negative = s.SetParagraphFormat(anchor, new ParagraphFormatOp { SpacingBefore = -240 });
+        Assert.False(negative.Success);
+        Assert.Equal(EditErrorCode.InvalidParagraphFormat, negative.Error!.Code);
+
+        var ruleAlone = s.SetParagraphFormat(anchor, new ParagraphFormatOp { LineSpacingRule = LineSpacingRule.Exact });
+        Assert.False(ruleAlone.Success);
+        Assert.Equal(EditErrorCode.InvalidParagraphFormat, ruleAlone.Error!.Code);
+
+        // A rejected op is validated before the undo snapshot, so nothing is undoable.
+        Assert.False(s.Undo());
+    }
+
+    [Fact]
+    public void DS338_SetParagraphFormat_LineSpacing_Rules()
+    {
+        using var s = new DocxSession(BuildDS001_SimpleTwoParagraphs());
+        var anchor = s.Project().AnchorIndex.Keys.First();
+
+        // Bare LineSpacing defaults the rule to auto (240ths of a line: 360 = 1.5×).
+        var auto = s.SetParagraphFormat(anchor, new ParagraphFormatOp { LineSpacing = 360 });
+        Assert.True(auto.Success, auto.Error?.Message);
+        var xml = s.Raw.GetXml(anchor);
+        Assert.Contains("w:line=\"360\"", xml);
+        Assert.Contains("w:lineRule=\"auto\"", xml);
+
+        // Exact spacing is in twips (480 = 24pt).
+        var exact = s.SetParagraphFormat(anchor, new ParagraphFormatOp
+        {
+            LineSpacing = 480,
+            LineSpacingRule = LineSpacingRule.Exact,
+        });
+        Assert.True(exact.Success, exact.Error?.Message);
+        var xml2 = s.Raw.GetXml(anchor);
+        Assert.Contains("w:line=\"480\"", xml2);
+        Assert.Contains("w:lineRule=\"exact\"", xml2);
+
+        var atLeast = s.SetParagraphFormat(anchor, new ParagraphFormatOp
+        {
+            LineSpacing = 480,
+            LineSpacingRule = LineSpacingRule.AtLeast,
+        });
+        Assert.True(atLeast.Success, atLeast.Error?.Message);
+        Assert.Contains("w:lineRule=\"atLeast\"", s.Raw.GetXml(anchor));
+    }
+
+    [Fact]
+    public void DS339_ParseParagraphFormatOp_WireShape()
+    {
+        // The one wire parser both bridges (WASM + stdio) and the MCP server route through.
+        var op = Docxodus.Internal.DocxSessionJson.ParseParagraphFormatOp(
+            """
+            { "firstLineIndent": 720, "spacingBefore": 240, "spacingAfter": 120,
+              "lineSpacing": 480, "lineSpacingRule": "atLeast" }
+            """);
+        Assert.Equal(720, op.FirstLineIndent);
+        Assert.Null(op.HangingIndent);
+        Assert.Equal(240, op.SpacingBefore);
+        Assert.Equal(120, op.SpacingAfter);
+        Assert.Equal(480, op.LineSpacing);
+        Assert.Equal(LineSpacingRule.AtLeast, op.LineSpacingRule);
+
+        var hang = Docxodus.Internal.DocxSessionJson.ParseParagraphFormatOp(
+            """{ "hangingIndent": 360, "lineSpacingRule": "exact", "lineSpacing": 300 }""");
+        Assert.Equal(360, hang.HangingIndent);
+        Assert.Equal(LineSpacingRule.Exact, hang.LineSpacingRule);
+
+        // Omitted fields stay null (tri-state: leave unchanged).
+        var empty = Docxodus.Internal.DocxSessionJson.ParseParagraphFormatOp("""{ "alignment": "center" }""");
+        Assert.Null(empty.FirstLineIndent);
+        Assert.Null(empty.HangingIndent);
+        Assert.Null(empty.SpacingBefore);
+        Assert.Null(empty.SpacingAfter);
+        Assert.Null(empty.LineSpacing);
+        Assert.Null(empty.LineSpacingRule);
+    }
+
+    [Fact]
+    public void DS340_SetParagraphFormat_ExplicitSpacing_ClearsDirectAutospacingFlag()
+    {
+        // w:beforeAutospacing/w:afterAutospacing make Word IGNORE the explicit w:before/w:after
+        // value, so SetParagraphFormat(SpacingBefore: …) on a paragraph carrying a direct flag
+        // would write a value Word never renders — a silent no-op from the caller's view.
+        // Writing an explicit value must clear the matching flag (Word's Paragraph dialog does
+        // the same when a typed value replaces "Auto") — and ONLY the matching flag: setting
+        // before must leave a direct afterAutospacing alone.
+        byte[] bytes;
+        using (var ms = new MemoryStream())
+        {
+            using (var wDoc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document))
+            {
+                var main = wDoc.AddMainDocumentPart();
+                main.Document = new Document(new Body());
+                main.AddNewPart<StyleDefinitionsPart>().Styles = BuildHeadingStyles();
+                main.AddNewPart<DocumentSettingsPart>().Settings = new Settings();
+                main.Document.Body!.Append(new Paragraph(
+                    new ParagraphProperties(new SpacingBetweenLines
+                    {
+                        Before = "100",
+                        BeforeAutoSpacing = true,
+                        After = "100",
+                        AfterAutoSpacing = true,
+                    }),
+                    new Run(new Text("Autospaced paragraph."))));
+                main.Document.Save();
+            }
+            bytes = ms.ToArray();
+        }
+
+        using var s = new DocxSession(bytes);
+        var anchor = s.Project().AnchorIndex.Keys.First();
+
+        var r = s.SetParagraphFormat(anchor, new ParagraphFormatOp { SpacingBefore = 240 });
+        Assert.True(r.Success, r.Error?.Message);
+        var xml = s.Raw.GetXml(anchor);
+        Assert.Contains("w:before=\"240\"", xml);
+        Assert.DoesNotContain("beforeAutospacing", xml);
+        Assert.Contains("afterAutospacing", xml); // untouched — only the matching flag clears
+
+        var r2 = s.SetParagraphFormat(anchor, new ParagraphFormatOp { SpacingAfter = 120 });
+        Assert.True(r2.Success, r2.Error?.Message);
+        var xml2 = s.Raw.GetXml(anchor);
+        Assert.Contains("w:after=\"120\"", xml2);
+        Assert.DoesNotContain("afterAutospacing", xml2);
+    }
+
+    private static string SaveDocXml(DocxSession s)
+    {
+        var bytes = s.Save();
+        using var ms = new MemoryStream(bytes);
+        using var verify = WordprocessingDocument.Open(ms, isEditable: false);
+        return verify.MainDocumentPart!.GetXDocument().Root!.ToString();
     }
 }

@@ -119,6 +119,14 @@ public sealed record ParagraphBorderEdge
 public enum ParagraphAlignment { Left, Center, Right, Justify }
 
 /// <summary>
+/// How <see cref="ParagraphFormatOp.LineSpacing"/> is interpreted — maps to
+/// <c>w:spacing/@w:lineRule</c>. Under <see cref="Auto"/> the value is in 240ths of a line
+/// (240 = single, 360 = 1.5×, 480 = double); under <see cref="Exact"/>/<see cref="AtLeast"/>
+/// it is a height in twips (20ths of a point — e.g. 480 = exactly 24pt).
+/// </summary>
+public enum LineSpacingRule { Auto, Exact, AtLeast }
+
+/// <summary>
 /// Which header/footer story a <see cref="DocxSession.SetHeaderText"/> /
 /// <see cref="DocxSession.SetFooterText"/> call targets. Maps to the
 /// <c>w:headerReference</c>/<c>w:footerReference</c> <c>w:type</c> attribute:
@@ -142,6 +150,36 @@ public enum HeaderFooterKind { Default, First, Even }
 public enum PageNumberField { CurrentPage, TotalPages }
 
 /// <summary>
+/// Section-level page-numbering setup for <see cref="DocxSession.SetPageNumbering"/> — the
+/// <c>w:pgNumType</c> element, which is what Word's <i>Format Page Numbers…</i> dialog writes.
+/// Each field is tri-state: <c>null</c> leaves that attribute exactly as it is (present or absent).
+/// Use <see cref="DocxSession.ClearPageNumbering"/> to remove them.
+/// </summary>
+/// <remarks>
+/// This governs how a <b>plain</b> <c>PAGE</c> field renders anywhere in the section, which is the
+/// normal way to number pages: set the section once, insert unswitched fields. It is distinct from
+/// the per-field <c>\*</c> switch <see cref="DocxSession.InsertPageNumberField"/> can stamp — that
+/// overrides the section for one field, and a field carrying one stops following this setting.
+/// </remarks>
+public sealed record PageNumberingOp
+{
+    /// <summary>
+    /// The page number this section starts at (<c>w:start</c>) — e.g. <c>1</c> to restart numbering
+    /// at the section break, which is what front-matter/body splits need. <c>null</c> leaves the
+    /// attribute unchanged; absent means the section continues the previous one's numbering.
+    /// </summary>
+    public int? Start { get; init; }
+
+    /// <summary>
+    /// The number format for this section's pages (<c>w:fmt</c>) — e.g.
+    /// <see cref="NumberFormat.LowerRoman"/> for <c>i, ii, iii</c> front matter. <c>null</c> leaves
+    /// the attribute unchanged; absent means Word's default (<c>1, 2, 3</c>).
+    /// <see cref="NumberFormat.Bullet"/> is rejected — pages cannot be bulleted.
+    /// </summary>
+    public NumberFormat? Format { get; init; }
+}
+
+/// <summary>
 /// Paragraph-level formatting for <see cref="DocxSession.SetParagraphFormat"/>. Each field
 /// is tri-state: null leaves it unchanged. Alignment sets w:jc; PageBreakBefore toggles
 /// w:pageBreakBefore (false removes); IndentDelta adjusts w:ind/@w:left by a twips delta
@@ -152,6 +190,47 @@ public sealed record ParagraphFormatOp
     public ParagraphAlignment? Alignment { get; init; }
     public int? IndentDelta { get; init; }
     public bool? PageBreakBefore { get; init; }
+
+    /// <summary>
+    /// First-line indent in twips (<c>w:ind/@w:firstLine</c>; 1440 = 1 inch) — how far the
+    /// paragraph's first line starts right of its left edge. Absolute, not a delta; 0 writes an
+    /// explicit "no first-line indent" (overriding a style-inherited one). Word treats
+    /// <c>w:firstLine</c>/<c>w:hanging</c> as one either/or slot, so setting this removes any
+    /// <c>@w:hanging</c>, and an op setting both this and <see cref="HangingIndent"/> is rejected
+    /// (<see cref="EditErrorCode.InvalidParagraphFormat"/>). Negative values are invalid
+    /// (the attribute is unsigned in OOXML).
+    /// </summary>
+    public int? FirstLineIndent { get; init; }
+
+    /// <summary>
+    /// Hanging indent in twips (<c>w:ind/@w:hanging</c>; 1440 = 1 inch) — how far every line
+    /// EXCEPT the first starts right of the paragraph's left edge. Mutually exclusive with
+    /// <see cref="FirstLineIndent"/>; setting this removes any <c>@w:firstLine</c>. Absolute;
+    /// 0 clears the hang explicitly; negatives are invalid.
+    /// </summary>
+    public int? HangingIndent { get; init; }
+
+    /// <summary>Space above the paragraph in twips (<c>w:spacing/@w:before</c>; 20 twips = 1pt,
+    /// so 240 = 12pt). Absolute; 0 writes an explicit zero; negatives are invalid.</summary>
+    public int? SpacingBefore { get; init; }
+
+    /// <summary>Space below the paragraph in twips (<c>w:spacing/@w:after</c>; 20 twips = 1pt).
+    /// Absolute; 0 writes an explicit zero; negatives are invalid.</summary>
+    public int? SpacingAfter { get; init; }
+
+    /// <summary>
+    /// Line spacing (<c>w:spacing/@w:line</c>). Units depend on <see cref="LineSpacingRule"/>:
+    /// 240ths of a line under <see cref="Docxodus.LineSpacingRule.Auto"/> (240 = single,
+    /// 360 = 1.5×, 480 = double), twips under <c>Exact</c>/<c>AtLeast</c>. Writes
+    /// <c>@w:lineRule</c> alongside (defaulting to <c>auto</c> when
+    /// <see cref="LineSpacingRule"/> is null); negatives are invalid.
+    /// </summary>
+    public int? LineSpacing { get; init; }
+
+    /// <summary>How <see cref="LineSpacing"/> is interpreted (<c>w:spacing/@w:lineRule</c>).
+    /// Only meaningful alongside <see cref="LineSpacing"/> — set without it, the op is rejected
+    /// (<see cref="EditErrorCode.InvalidParagraphFormat"/>).</summary>
+    public LineSpacingRule? LineSpacingRule { get; init; }
 
     /// <summary>Top paragraph border (<c>w:pBdr/w:top</c>). null = leave unchanged.</summary>
     public ParagraphBorderEdge? TopBorder { get; init; }
@@ -185,8 +264,76 @@ public sealed record TableInsertOptions
     public IReadOnlyList<int>? ColumnWidths { get; init; }
 }
 
-/// <summary>List membership for <see cref="DocxSession.ApplyListFormat"/>.</summary>
-public enum ListFormat { None, Bullet, Decimal }
+/// <summary>Which table edges a <see cref="DocxSession.SetTableBorders"/> call targets:
+/// <see cref="Outside"/> = top/left/bottom/right, <see cref="Inside"/> = the inner grid lines
+/// (<c>w:insideH</c>/<c>w:insideV</c>), <see cref="All"/> = both.</summary>
+public enum TableBorderScope { All, Outside, Inside }
+
+/// <summary>Shading granularity for <see cref="DocxSession.SetCellShading"/>: the one cell the
+/// anchor sits in, or every cell of its row (header-row banding).</summary>
+public enum TableShadingScope { Cell, Row }
+
+/// <summary>Height rule for <see cref="TableRowOptions.HeightTwips"/>. Values map to
+/// <c>w:trHeight/@w:hRule</c>.</summary>
+public enum TableRowHeightRule { Auto, AtLeast, Exact }
+
+/// <summary>Row-level table properties written by <see cref="DocxSession.SetTableRowOptions"/>.
+/// Null values leave the corresponding property untouched. A zero <see cref="HeightTwips"/>
+/// removes any explicit row height.</summary>
+public sealed record TableRowOptions
+{
+    public bool? RepeatHeader { get; init; }
+    public bool? AllowBreakAcrossPages { get; init; }
+    public int? HeightTwips { get; init; }
+    public TableRowHeightRule HeightRule { get; init; } = TableRowHeightRule.AtLeast;
+}
+
+/// <summary>Border specification for <see cref="DocxSession.SetTableBorders"/>. Written as
+/// explicit <c>w:tblBorders</c> edges, so it overrides any style-inherited borders; edges
+/// outside <see cref="Scope"/> are left untouched.</summary>
+public sealed record TableBorderSpec
+{
+    /// <summary>Which edges to write. Default <see cref="TableBorderScope.All"/>.</summary>
+    public TableBorderScope Scope { get; init; } = TableBorderScope.All;
+
+    /// <summary>Border line style (<c>w:val</c>): single, double, thick, dotted, dashed, … —
+    /// or "none" to remove the targeted edges (written as explicit none, like
+    /// <see cref="TableInsertOptions.Borderless"/>). Default "single".</summary>
+    public string? Style { get; init; }
+
+    /// <summary>Border weight in eighths of a point (<c>w:sz</c>). Default 4 (= 0.5pt), the same
+    /// thin rule <see cref="DocxSession.InsertTable"/> writes.</summary>
+    public int? Size { get; init; }
+
+    /// <summary>Border color as a hex RRGGBB triplet without '#', or "auto" (<c>w:color</c>).
+    /// Default "auto".</summary>
+    public string? Color { get; init; }
+}
+
+/// <summary>
+/// List membership for <see cref="DocxSession.ApplyListFormat"/> /
+/// <see cref="DocxSession.ApplyListFormatRange"/>. The non-<see cref="None"/> members decompose
+/// (via <c>Internal.NumberFormats.FromListFormat</c>) into an underlying <see cref="NumberFormat"/>
+/// plus a parenthesized-level-text flag: <see cref="Decimal"/> renders <c>1.</c> while
+/// <see cref="DecimalParenthesis"/> renders <c>(1)</c> — same <c>w:numFmt</c>, different
+/// <c>w:lvlText</c>. The <c>*Parenthesis</c> variants are the legal-drafting presets
+/// (<c>(a)</c>, <c>(i)</c>, <c>(1)</c>).
+/// </summary>
+public enum ListFormat
+{
+    None,
+    Bullet,
+    Decimal,
+    LowerLetter,
+    UpperLetter,
+    LowerRoman,
+    UpperRoman,
+    DecimalParenthesis,
+    LowerLetterParenthesis,
+    UpperLetterParenthesis,
+    LowerRomanParenthesis,
+    UpperRomanParenthesis,
+}
 
 /// <summary>
 /// Per-fragment visible formatting reported by <see cref="DocxSession.Grep"/>.
@@ -723,6 +870,21 @@ public sealed record SectionInfo
     /// <summary>The footer stories that effectively apply to this section — see
     /// <see cref="HeaderRefs"/>.</summary>
     required public IReadOnlyList<HeaderFooterRef> FooterRefs { get; init; }
+
+    /// <summary>
+    /// The page number this section starts at (<c>w:pgNumType/@w:start</c>), or <c>null</c> when the
+    /// attribute is absent — meaning the section continues the previous section's numbering. Read
+    /// counterpart of <see cref="PageNumberingOp.Start"/>.
+    /// </summary>
+    public int? PageNumberStart { get; init; }
+
+    /// <summary>
+    /// This section's page-number format (<c>w:pgNumType/@w:fmt</c>), or <c>null</c> when the
+    /// attribute is absent — meaning Word's default (<c>1, 2, 3</c>). Deliberately NOT defaulted to
+    /// <see cref="NumberFormat.Decimal"/>: a UI needs to tell "inherits the default" from
+    /// "explicitly decimal" to avoid writing an attribute the document never had.
+    /// </summary>
+    public NumberFormat? PageNumberFormat { get; init; }
 }
 
 /// <summary>
@@ -840,6 +1002,80 @@ public sealed record DiffEntry
 
 public sealed record MarkdownPatch(string ScopeAnchorId, string Markdown);
 
+/// <summary>One top-level render unit in a <see cref="RenderPlan"/> — a body block
+/// (<c>p</c>/<c>h</c>/<c>li</c>), one whole table (<c>tbl</c>, its rows/cells/cell
+/// paragraphs subsumed), or one footnote/endnote definition (<c>fn</c>/<c>en</c>).
+/// <para><see cref="Sig"/> is a content signature carried ONLY by container units
+/// (<c>tbl</c>/<c>fn</c>/<c>en</c>): a container's unid is structural (tag-name
+/// signature) and survives edits INSIDE it — a row insert or a note text edit keeps
+/// the container's unid — so a renderer diffing by unid alone would keep a stale
+/// node. The signature hashes the descendant unids, which any inner content or
+/// structure change re-derives, so a changed container diffs as an in-place
+/// substitution. <c>null</c> for leaf blocks, whose own unid IS their content
+/// signature.</para></summary>
+public sealed record RenderUnit(string Id, string Kind, string? Sig = null);
+
+/// <summary>
+/// The ordered top-level render units per scope container — the authority for "what
+/// blocks exist, in what order" that an incremental renderer diffs its DOM against.
+/// The projection's flat <c>AnchorIndex</c> cannot express table containment (a cell
+/// paragraph and a body paragraph are both kind <c>p</c>); this plan can.
+/// </summary>
+public sealed record RenderPlan(
+    System.Collections.Generic.IReadOnlyList<RenderUnit> Body,
+    System.Collections.Generic.IReadOnlyList<RenderUnit> Footnotes,
+    System.Collections.Generic.IReadOnlyList<RenderUnit> Endnotes);
+
+/// <summary>
+/// One footnote/endnote in citation order. <see cref="Id"/> is the note's
+/// <c>w:id</c> as written in the XML; <see cref="Ordinal"/> is its 1-based
+/// citation position — which IS its displayed number (ids ascend in reference
+/// order, the invariant every Word file holds). A client that renumbers rendered
+/// note chrome (markers, hrefs, list values) after an insert walks its markers in
+/// document order and applies the k-th entry to the k-th marker.
+/// </summary>
+public sealed record NoteListEntry(string Id, string DefAnchorId, int Ordinal);
+
+/// <summary>
+/// One native Word comment, in comments-part order — see <see cref="DocxSession.ListComments"/>.
+/// <see cref="DefAnchorId"/> addresses the definition (kind <c>cmt</c>) for
+/// <see cref="DocxSession.UpdateComment"/>/<see cref="DocxSession.RemoveComment"/>;
+/// <see cref="Date"/> is the raw <c>w:date</c> attribute string (null when absent);
+/// <see cref="Text"/> is the flattened body (paragraphs joined by a space, the
+/// <c>w:annotationRef</c> mark excluded). <see cref="ParentAnchorId"/> resolves
+/// <c>w15:paraIdParent</c> back to the parent definition anchor; <see cref="Resolved"/>
+/// reflects <c>w15:done</c>. Both are null when this comment has no
+/// <c>commentsExtended</c> entry. The numeric <c>w:id</c> is deliberately not surfaced —
+/// comments are addressed by anchor everywhere in this API.
+/// </summary>
+public sealed record CommentListEntry(
+    string DefAnchorId, string Author, string? Initials, string? Date, string Text)
+{
+    /// <summary>The parent definition's stable <c>cmt</c> anchor for a reply; null for a
+    /// top-level or legacy comment.</summary>
+    public string? ParentAnchorId { get; init; }
+
+    /// <summary>Word's <c>w15:done</c> state; null when no extension entry exists.</summary>
+    public bool? Resolved { get; init; }
+}
+
+/// <summary>
+/// One tracked revision, read directly off the live document's markup in document
+/// order — see <see cref="DocxSession.ListRevisions"/>. <see cref="Id"/> is stable
+/// while the underlying markup exists (derived from the markup's own <c>w:id</c>
+/// attributes, so resolving OTHER revisions never renames it) and is what
+/// <see cref="DocxSession.AcceptRevision"/>/<see cref="DocxSession.RejectRevision"/>
+/// address. <see cref="Type"/> is <c>"insert"</c>, <c>"delete"</c>, <c>"move"</c>
+/// (a linked move pair — both sides resolve together), or <c>"format"</c>.
+/// <see cref="Author"/>/<see cref="Date"/> are the true <c>w:author</c>/<c>w:date</c>
+/// from the markup (date null when absent). <see cref="Text"/> is the revision's
+/// visible text (the deleted text for deletions, <c>¶</c> for a revised paragraph
+/// mark, the affected text for format changes). <see cref="AnchorId"/> is the
+/// containing block's anchor (null when the block isn't projection-addressable).
+/// </summary>
+public sealed record RevisionListEntry(
+    string Id, string Type, string Author, string? Date, string Text, string? AnchorId);
+
 /// <summary>Summary returned by <see cref="DocxSession.CompactRuns"/>.</summary>
 public sealed record CompactResult
 {
@@ -872,6 +1108,27 @@ public enum EditErrorCode
     UnknownStyle,
     InvalidListLevel,
 
+    /// <summary>A list start value OOXML cannot express: <c>w:startOverride/@w:val</c> is a
+    /// non-negative decimal, so <see cref="DocxSession.SetListStartOverride"/> rejects a
+    /// negative value.</summary>
+    InvalidListStartValue,
+
+    /// <summary>A page-numbering value that OOXML cannot express: a start page below zero, or
+    /// <see cref="NumberFormat.Bullet"/> as a page-number format (neither <c>w:pgNumType/@w:fmt</c>
+    /// nor the field <c>\*</c> switch has a bullet notion).</summary>
+    InvalidPageNumbering,
+
+    /// <summary>A <see cref="ParagraphFormatOp"/> that OOXML cannot express: both
+    /// <c>FirstLineIndent</c> and <c>HangingIndent</c> in one op (<c>w:ind</c> holds one or the
+    /// other), a negative indent/spacing value (the attributes are unsigned), or a
+    /// <c>LineSpacingRule</c> without the <c>LineSpacing</c> it qualifies.</summary>
+    InvalidParagraphFormat,
+
+    /// <summary>A table-styling value the op cannot express: a column-width list whose length
+    /// doesn't match the table's column count (or a non-positive width), a shading fill that is
+    /// neither a hex RRGGBB triplet nor "auto", or a negative border size.</summary>
+    InvalidTableStyling,
+
     MalformedXml,
     DisallowedNamespace,
     IncompatibleElementType,
@@ -883,6 +1140,17 @@ public enum EditErrorCode
     DuplicateAnnotationId,
     AnnotationNotFound,
     EmptyAnnotationSpan,
+
+    /// <summary>A zero-length span passed to <see cref="DocxSession.AddComment"/>, or a
+    /// whole-block comment requested on a paragraph with no text — a comment range must
+    /// cover at least one character.</summary>
+    EmptyCommentSpan,
+
+    /// <summary>The revision id passed to <see cref="DocxSession.AcceptRevision"/>/
+    /// <see cref="DocxSession.RejectRevision"/> matches no revision in the current
+    /// markup — never listed, already resolved, or removed by resolving an enclosing
+    /// revision. Re-<see cref="DocxSession.ListRevisions"/> for the current set.</summary>
+    RevisionNotFound,
 
     InternalError,
 }
@@ -940,8 +1208,9 @@ public sealed class DocxSessionSettings
     public bool PersistAnchorIds { get; init; } = false;
 
     /// <summary>
-    /// When <c>true</c>, <c>ReplaceText</c>/<c>ReplaceTextRange</c>/<c>ReplaceMatch</c>
-    /// payloads (and replacements passed to <c>InsertParagraph</c> / <c>ReplaceCellContent</c>)
+    /// When <c>true</c>, <c>ReplaceText</c>/<c>ReplaceTextRange</c>/<c>ReplaceMatch</c>/
+    /// <c>ReplaceTextAtSpan</c>/<c>ReplaceInner</c> payloads (and replacements passed to
+    /// <c>InsertParagraph</c> / <c>ReplaceCellContent</c>)
     /// have ASCII <c>"</c> and <c>'</c> converted to typographic curly quotes
     /// (U+201C/U+201D and U+2018/U+2019) based on context — open quote at the start
     /// of a string, after whitespace, or after an open-bracket; close quote elsewhere.
@@ -950,6 +1219,14 @@ public sealed class DocxSessionSettings
     /// through unchanged) — see issue #140.
     /// </summary>
     public bool SmartQuotes { get; init; } = false;
+
+    /// <summary>
+    /// When <c>false</c>, mutation ops return <c>Patch = null</c> and skip the per-op
+    /// scope re-projection that builds it. For clients that re-render from HTML (the
+    /// browser editor) the patch is dead weight — on a 350-block document it is a large
+    /// share of every op's latency. Default <c>true</c> (wire-compatible).
+    /// </summary>
+    public bool EmitMarkdownPatch { get; init; } = true;
 
     /// <summary>
     /// When <c>true</c> (default), the session projects the document at construction
@@ -972,12 +1249,21 @@ public sealed class DocxSession : IDisposable
     private MarkdownProjection? _initialProjection;
     private bool _disposed;
     private int _revisionCounter = 1000;
+    private long _lastFormatRevisionTicks;
     private RawDocxOps? _raw;
+
+    // Mutable session configuration (issue #304): seeded from _settings at construction,
+    // switchable mid-session via SetTrackedChanges/SetRevisionAuthor. Session config, not
+    // document state — never captured in undo snapshots.
+    private TrackedChangeMode _trackedChanges;
+    private string? _revisionAuthor;
 
     public DocxSession(byte[] docxBytes, DocxSessionSettings? settings = null)
     {
         ArgumentNullException.ThrowIfNull(docxBytes);
         _settings = settings ?? new DocxSessionSettings();
+        _trackedChanges = _settings.TrackedChanges;
+        _revisionAuthor = _settings.RevisionAuthor;
         _history = new Internal.UndoRing<DocumentSnapshot>(_settings.UndoDepth);
         _stream = new MemoryStream();
         _stream.Write(docxBytes, 0, docxBytes.Length);
@@ -989,6 +1275,36 @@ public sealed class DocxSession : IDisposable
     }
 
     public Exception? LastInternalError { get; private set; }
+
+    /// <summary>How subsequent mutations are recorded — switchable mid-session (issue #304).</summary>
+    public TrackedChangeMode TrackedChanges => _trackedChanges;
+
+    /// <summary>Author stamped on tracked-change markup; null means the "docxodus" default.</summary>
+    public string? RevisionAuthor => _revisionAuthor;
+
+    /// <summary>
+    /// Switch how subsequent mutations are recorded. Session configuration, not a document
+    /// mutation: takes no undo snapshot (Undo/Redo never change the mode) and never touches
+    /// already-applied markup — switching to <see cref="TrackedChangeMode.Accept"/> does not
+    /// accept existing revisions, and switching to <see cref="TrackedChangeMode.RenderInline"/>
+    /// does not retroactively wrap prior direct edits.
+    /// </summary>
+    public void SetTrackedChanges(TrackedChangeMode mode)
+    {
+        if (_disposed) return;
+        _trackedChanges = mode;
+    }
+
+    /// <summary>
+    /// Change the author stamped on subsequent tracked-change markup (null restores the
+    /// "docxodus" default). Session configuration — same non-undoable semantics as
+    /// <see cref="SetTrackedChanges"/>. Enables multi-author edits in one session.
+    /// </summary>
+    public void SetRevisionAuthor(string? author)
+    {
+        if (_disposed) return;
+        _revisionAuthor = author;
+    }
 
     public MarkdownProjection Project()
     {
@@ -1128,10 +1444,365 @@ public sealed class DocxSession : IDisposable
     /// to a Unid scan, so agents that hold cached ids keep working — matching the
     /// promise in <c>docs/architecture/docx_mutation_api.md</c>.
     /// </summary>
+    /// <summary>
+    /// The anchor index for LOOKUP (mutations, EditResult anchors). Reuses the full
+    /// projection's index when one is cached; otherwise builds and caches the cheap
+    /// index-only variant (no markdown emission, no per-entry TextPreview/AutoNumberPrefix)
+    /// — see <see cref="WmlToMarkdownConverter.BuildAnchorIndexOnly"/>. Entries from this
+    /// path therefore carry empty previews; consumers that need enrichment must call
+    /// <see cref="Project"/> explicitly.
+    /// </summary>
+    internal IReadOnlyDictionary<string, AnchorTarget> AnchorIndex()
+    {
+        ThrowIfDisposed();
+        if (_cachedProjection is not null) return _cachedProjection.AnchorIndex;
+        return _cachedAnchorIndex ??=
+            WmlToMarkdownConverter.BuildAnchorIndexOnly(_doc!, _settings.ProjectionSettings);
+    }
+
+    private IReadOnlyDictionary<string, AnchorTarget>? _cachedAnchorIndex;
+
+    /// <summary>
+    /// The ordered top-level render units per scope container — see <see cref="RenderPlan"/>.
+    /// Body = the main body's direct children in document order (each <c>w:p</c> under its
+    /// projected kind, each <c>w:tbl</c> as ONE <c>tbl</c> unit); Footnotes/Endnotes = the
+    /// non-boilerplate note definitions in part order. Elements the projection does not
+    /// address (e.g. <c>w:sectPr</c>) are skipped. Unlike the projection itself, empty
+    /// paragraphs are ALWAYS listed — the plan mirrors the rendered DOM, which contains
+    /// every block regardless of <see cref="EmptyParagraphMode"/>.
+    /// </summary>
+    public RenderPlan ListBlocks()
+    {
+        ThrowIfDisposed();
+        _ = AnchorIndex(); // guarantees Unids are assigned on every projected part
+
+        var body = new List<RenderUnit>();
+        var bodyEl = _doc!.MainDocumentPart?.GetXDocument().Root?.Element(W.body);
+        if (bodyEl is not null)
+        {
+            foreach (var el in bodyEl.Elements())
+            {
+                string? kind =
+                    el.Name == W.tbl ? "tbl" :
+                    el.Name == W.p ? WmlToMarkdownConverter.KindFor(el) : null;
+                var unid = (string?)el.Attribute(PtOpenXml.Unid);
+                if (kind is null || unid is null) continue;
+                body.Add(new RenderUnit($"{kind}:body:{unid}", kind, UnidHelper.ContentHash(el)));
+            }
+        }
+
+        List<RenderUnit> Notes(XElement? root, XName noteName, bool endnotes, string kindScope)
+        {
+            var list = new List<RenderUnit>();
+            if (root is null) return list;
+            // MIRRORS THE RENDERER exactly (WmlToHtmlConverter's notes sections), which
+            // is the only contract that lets a DOM diff work:
+            //  - with ≥1 citation, the section renders the CITED notes in citation order
+            //    (the tracker path) — an uncited note (Word's continuationNotice) does
+            //    NOT render;
+            //  - with zero citations, it renders every non-separator note in part order
+            //    (so an uncited notice DOES render there).
+            var cited = ListNotes(endnotes);
+            if (cited.Count > 0)
+            {
+                foreach (var n in cited)
+                    list.Add(new RenderUnit(n.DefAnchorId, kindScope,
+                        ResolveNoteDef(root, noteName, n.Id) is { } def ? UnidHelper.ContentHash(def) : null));
+                return list;
+            }
+            foreach (var n in root.Elements(noteName))
+            {
+                if ((string?)n.Attribute(W.type) is "separator" or "continuationSeparator") continue;
+                var unid = (string?)n.Attribute(PtOpenXml.Unid);
+                if (unid is null) continue;
+                list.Add(new RenderUnit($"{kindScope}:{kindScope}:{unid}", kindScope, UnidHelper.ContentHash(n)));
+            }
+            return list;
+        }
+
+        static XElement? ResolveNoteDef(XElement root, XName noteName, string id) =>
+            root.Elements(noteName).FirstOrDefault(n => (string?)n.Attribute(W.id) == id);
+
+        var main = _doc!.MainDocumentPart;
+        return new RenderPlan(
+            body,
+            Notes(main?.FootnotesPart?.GetXDocument().Root, W.footnote, endnotes: false, "fn"),
+            Notes(main?.EndnotesPart?.GetXDocument().Root, W.endnote, endnotes: true, "en"));
+    }
+
+    /// <summary>
+    /// The document's footnotes (or endnotes) in citation order — see
+    /// <see cref="NoteListEntry"/>. References are collected from the main body in
+    /// document order (Word disallows note references anywhere else this API can
+    /// author them); a reference whose definition is missing is skipped.
+    /// </summary>
+    public IReadOnlyList<NoteListEntry> ListNotes(bool endnotes = false)
+    {
+        ThrowIfDisposed();
+        _ = AnchorIndex(); // guarantees Unids on the note parts
+
+        var result = new List<NoteListEntry>();
+        var main = _doc!.MainDocumentPart;
+        var bodyRoot = main?.GetXDocument().Root;
+        var notesRoot = endnotes
+            ? main?.EndnotesPart?.GetXDocument().Root
+            : main?.FootnotesPart?.GetXDocument().Root;
+        if (bodyRoot is null || notesRoot is null) return result;
+
+        var refName = endnotes ? W.endnoteReference : W.footnoteReference;
+        var defName = endnotes ? W.endnote : W.footnote;
+        var kindScope = endnotes ? "en" : "fn";
+
+        var defsById = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        foreach (var def in notesRoot.Elements(defName))
+        {
+            var defId = (string?)def.Attribute(W.id);
+            if (defId is not null) defsById[defId] = def;
+        }
+
+        foreach (var r in bodyRoot.Descendants(refName))
+        {
+            var id = (string?)r.Attribute(W.id);
+            if (id is null || !defsById.TryGetValue(id, out var def)) continue;
+            var unid = (string?)def.Attribute(PtOpenXml.Unid);
+            if (unid is null) continue;
+            result.Add(new NoteListEntry(id, $"{kindScope}:{kindScope}:{unid}", result.Count + 1));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Remove a native Word comment, addressed by its definition anchor (kind <c>cmt</c>):
+    /// the <c>w:comment</c> definition, its body-side marker triple
+    /// (<c>w:commentRangeStart</c>/<c>w:commentRangeEnd</c>/<c>w:commentReference</c>, wrapper
+    /// run included) everywhere in the package, and any <c>commentsExtended</c>/
+    /// <c>commentsIds</c> threading entries keyed by its paragraphs' <c>w14:paraId</c> — a
+    /// surviving reply whose parent was removed becomes top-level. Delegates to the same
+    /// teardown <see cref="DeleteBlock"/> performs for a <c>cmt</c> anchor; this wrapper adds
+    /// only the comment-specific kind guard. The comments part itself is kept even when the
+    /// last comment is removed (part deletion happens only via <see cref="Undo"/> of the
+    /// create).
+    /// </summary>
+    public EditResult RemoveComment(string commentAnchorId)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+
+        var target = FindAnchor(commentAnchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {commentAnchorId}", commentAnchorId);
+        if (target.Anchor.Kind != "cmt")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"RemoveComment requires a comment definition anchor (kind cmt); got kind={target.Anchor.Kind}",
+                commentAnchorId);
+
+        return DeleteBlock(commentAnchorId);
+    }
+
+    /// <summary>
+    /// The document's native Word comments in comments-part order — see
+    /// <see cref="CommentListEntry"/>. Read-only; returns an empty list when the document
+    /// has no comments part.
+    /// </summary>
+    public IReadOnlyList<CommentListEntry> ListComments()
+    {
+        ThrowIfDisposed();
+        _ = AnchorIndex(); // guarantees Unids on the comments part
+
+        var result = new List<CommentListEntry>();
+        var main = _doc!.MainDocumentPart;
+        var root = main?.WordprocessingCommentsPart?.GetXDocument().Root;
+        if (root is null) return result;
+
+        var comments = root.Elements(W.comment).ToList();
+        var anchorByParaId = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var c in comments)
+        {
+            var unid = (string?)c.Attribute(PtOpenXml.Unid);
+            var paraId = (string?)c.Elements(W.p).LastOrDefault()?.Attribute(W14.paraId);
+            if (unid is not null && paraId is not null)
+                anchorByParaId[paraId] = $"cmt:cmt:{unid}";
+        }
+
+        var commentExByParaId = main?.WordprocessingCommentsExPart?.GetXDocument().Root?
+            .Elements(Internal.CommentOps.W15 + "commentEx")
+            .Where(e => (string?)e.Attribute(Internal.CommentOps.W15 + "paraId") is not null)
+            .GroupBy(e => (string)e.Attribute(Internal.CommentOps.W15 + "paraId")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal)
+            ?? new Dictionary<string, XElement>(StringComparer.Ordinal);
+
+        foreach (var c in comments)
+        {
+            var unid = (string?)c.Attribute(PtOpenXml.Unid);
+            if (unid is null) continue;
+
+            string? parentAnchorId = null;
+            bool? resolved = null;
+            var paraId = (string?)c.Elements(W.p).LastOrDefault()?.Attribute(W14.paraId);
+            if (paraId is not null && commentExByParaId.TryGetValue(paraId, out var commentEx))
+            {
+                resolved = Internal.CommentOps.ParseDone(
+                    (string?)commentEx.Attribute(Internal.CommentOps.W15 + "done"));
+                var parentParaId = (string?)commentEx.Attribute(Internal.CommentOps.W15 + "paraIdParent");
+                if (parentParaId is not null)
+                    anchorByParaId.TryGetValue(parentParaId, out parentAnchorId);
+            }
+
+            result.Add(new CommentListEntry(
+                $"cmt:cmt:{unid}",
+                (string?)c.Attribute(W.author) ?? "unknown",
+                (string?)c.Attribute(W.initials),
+                (string?)c.Attribute(W.date),
+                Internal.CommentOps.FlattenBodyText(c))
+            {
+                ParentAnchorId = parentAnchorId,
+                Resolved = resolved,
+            });
+        }
+        return result;
+    }
+
+    // ─── Tracked revisions: markup-native listing + selective resolution (issue #318) ───
+
+    /// <summary>
+    /// Enumerate the document's tracked revisions directly off the live markup, in
+    /// document order across every story RevisionProcessor walks (body, headers,
+    /// footers, footnotes, endnotes). Contiguous markup of the same kind and author
+    /// groups into one entry per user-visible change (an inserted paragraph is ONE
+    /// revision: its runs plus its mark); a named move pair is one <c>"move"</c> entry
+    /// covering both sides. Ids derive from the markup's <c>w:id</c> attributes, so
+    /// they are stable across calls and across resolution of other revisions —
+    /// unlike the re-diff listing, authors/dates are the markup's own. Not
+    /// enumerated in v1 (still resolved by whole-document accept/reject):
+    /// <c>cellIns</c>/<c>cellDel</c>/<c>cellMerge</c>, content-control ins/del
+    /// ranges, and <c>numPr</c> numbering-ins markers.
+    /// </summary>
+    public IReadOnlyList<RevisionListEntry> ListRevisions()
+    {
+        ThrowIfDisposed();
+        _ = AnchorIndex(); // guarantees Unids so entries can carry block anchors
+
+        var parts = RevisionStoryParts();
+        var groups = Internal.RevisionOps.Enumerate(parts.Select(p => p.Root).ToList());
+        var result = new List<RevisionListEntry>(groups.Count);
+        foreach (var g in groups)
+        {
+            var partUri = parts[g.PartIndex].Part.Uri.ToString();
+            string? anchorId = null;
+            if (g.Units.Count > 0)
+            {
+                var first = g.Units[0];
+                for (var a = first.Paragraph ?? first.MarkedRow ?? first.Element; a is not null; a = a.Parent)
+                {
+                    var unid = (string?)a.Attribute(PtOpenXml.Unid);
+                    if (unid is null) continue;
+                    if (AnchorForUnid(unid, partUri) is { } anch) anchorId = anch.Id;
+                    break;
+                }
+            }
+            result.Add(new RevisionListEntry(
+                g.Id, g.Type, g.Author, g.Date, Internal.RevisionOps.GroupText(g), anchorId));
+        }
+        return result;
+    }
+
+    /// <summary>Accept ONE revision by the id <see cref="ListRevisions"/> reported —
+    /// insertions keep their content (markup unwrapped), deletions are carried out,
+    /// a move materializes at its destination, a format change keeps the new
+    /// properties. An undoable session mutation; every other revision's markup (and
+    /// id) is left untouched.</summary>
+    public EditResult AcceptRevision(string revisionId) => ResolveRevision(revisionId, accept: true);
+
+    /// <summary>Reject ONE revision by id — the inverse of <see cref="AcceptRevision"/>:
+    /// insertions are removed, deleted content is restored (<c>w:delText</c> back to
+    /// <c>w:t</c>), a move stays at its source, a format change restores the stored
+    /// old properties.</summary>
+    public EditResult RejectRevision(string revisionId) => ResolveRevision(revisionId, accept: false);
+
+    private EditResult ResolveRevision(string revisionId, bool accept)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+        if (string.IsNullOrEmpty(revisionId))
+            return EditResult.Fail(EditErrorCode.RevisionNotFound, "revision id is empty");
+
+        _ = AnchorIndex();
+        var parts = RevisionStoryParts();
+        var groups = Internal.RevisionOps.Enumerate(parts.Select(p => p.Root).ToList());
+        var group = groups.FirstOrDefault(x => x.Id == revisionId);
+        if (group is null)
+            return EditResult.Fail(EditErrorCode.RevisionNotFound, $"revision not found: {revisionId}");
+
+        var partUri = parts[group.PartIndex].Part.Uri.ToString();
+
+        // Capture the block anchors the resolution touches BEFORE applying — elements
+        // detach during Apply and can no longer be resolved to a part afterwards.
+        var modified = new List<Anchor>();
+        var seenModified = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var u in group.Units)
+        {
+            for (var a = u.Paragraph ?? u.MarkedRow ?? u.Element; a is not null; a = a.Parent)
+            {
+                var unid = (string?)a.Attribute(PtOpenXml.Unid);
+                if (unid is null) continue;
+                if (AnchorForUnid(unid, partUri) is { } anch && seenModified.Add(anch.Id))
+                    modified.Add(anch);
+                break;
+            }
+        }
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var removedElements = Internal.RevisionOps.Apply(group, accept);
+
+            var removed = new List<Anchor>();
+            var seenRemoved = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var el in removedElements)
+            {
+                foreach (var d in el.DescendantsAndSelf())
+                {
+                    var unid = (string?)d.Attribute(PtOpenXml.Unid);
+                    if (unid is null) continue;
+                    if (AnchorForUnid(unid, partUri) is { } anch && seenRemoved.Add(anch.Id))
+                        removed.Add(anch);
+                }
+            }
+
+            InvalidateProjectionCache();
+            return new EditResult
+            {
+                Success = true,
+                Modified = modified.Where(m => !seenRemoved.Contains(m.Id)).ToList(),
+                Removed = removed,
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            _ = _history.PopForUndo();
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message);
+        }
+    }
+
+    /// <summary>The story parts revision markup lives in, in the fixed order the
+    /// revision enumeration indexes them (main, headers, footers, footnotes, endnotes
+    /// — the same set RevisionProcessor's whole-document accept/reject walks).</summary>
+    private List<(OpenXmlPart Part, XElement Root)> RevisionStoryParts()
+    {
+        var list = new List<(OpenXmlPart, XElement)>();
+        foreach (var part in EnumerateProjectedPartsForScopes(
+            ProjectionScopes.Body | ProjectionScopes.Headers | ProjectionScopes.Footers
+            | ProjectionScopes.Footnotes | ProjectionScopes.Endnotes))
+        {
+            var root = part.GetXDocument().Root;
+            if (root is not null) list.Add((part, root));
+        }
+        return list;
+    }
+
     internal AnchorTarget? FindAnchor(string? anchorId)
     {
         if (anchorId is null) return null;
-        var index = Project().AnchorIndex;
+        var index = AnchorIndex();
         if (index.TryGetValue(anchorId, out var direct)) return direct;
         int lastColon = anchorId.LastIndexOf(':');
         if (lastColon <= 0 || lastColon == anchorId.Length - 1) return null;
@@ -1161,7 +1832,7 @@ public sealed class DocxSession : IDisposable
     {
         if (unid is null) return null;
         AnchorTarget? fallback = null;
-        foreach (var t in Project().AnchorIndex.Values)
+        foreach (var t in AnchorIndex().Values)
         {
             if (t.Unid != unid) continue;
             if (preferPartUri is not null && t.PartUri == preferPartUri) return t.Anchor;
@@ -1195,6 +1866,7 @@ public sealed class DocxSession : IDisposable
     public AnchorInfo? GetAnchorInfo(string anchorId)
     {
         ThrowIfDisposed();
+        _ = Project(); // AnchorInfo's product IS the enrichment — never serve the index-only (empty-preview) entries.
         var target = FindAnchor(anchorId);
         if (target is null) return null;
         return new AnchorInfo(target.Anchor.Id, target.Anchor.Kind, target.Anchor.Scope, target.TextPreview)
@@ -1213,6 +1885,7 @@ public sealed class DocxSession : IDisposable
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(anchorIds);
+        _ = Project(); // See GetAnchorInfo — enrichment required, index-only entries won't do.
 
         var result = new Dictionary<string, AnchorInfo?>(StringComparer.Ordinal);
         foreach (var id in anchorIds)
@@ -1822,6 +2495,12 @@ public sealed class DocxSession : IDisposable
     /// paragraph don't invalidate each other's offsets. The whole call records a single undo
     /// snapshot — <see cref="Undo"/> rolls back every replacement together.
     /// </para>
+    /// <para>
+    /// In <see cref="TrackedChangeMode.RenderInline"/>, the untouched prefix/suffix runs stay
+    /// ordinary text, the selected slices are copied (with their original run properties) to
+    /// <c>w:del/w:r/w:delText</c>, and one first-run-formatted replacement is emitted as
+    /// <c>w:ins/w:r/w:t</c>. Inline containers and zero-width semantic markers remain in place.
+    /// </para>
     /// </remarks>
     public IReadOnlyList<EditResult> ReplaceTextRange(
         string anchorId,
@@ -1861,17 +2540,29 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
+            var tracked = _trackedChanges == TrackedChangeMode.RenderInline;
+            var revisionAuthor = _revisionAuthor ?? "docxodus";
+            var revisionDate = tracked
+                ? DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                : null;
+
             // Reverse offset order so earlier-offset matches' SpanInElement stays valid
             // after later-offset edits land — see DS112/DS115.
             foreach (var match in matches.OrderByDescending(m => m.Span.Start))
-                ApplyFragmentReplacement(element, match, replace);
+            {
+                if (tracked)
+                    ApplyFragmentReplacementTracked(
+                        element, match, replace, revisionAuthor, revisionDate!);
+                else
+                    ApplyFragmentReplacement(element, match, replace);
+            }
 
             InvalidateProjectionCache();
             var success = new EditResult
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
             return Enumerable.Repeat(success, matches.Count).ToArray();
         }
@@ -1923,7 +2614,7 @@ public sealed class DocxSession : IDisposable
     }
 
     /// <summary>
-    /// Surgical replacement of an exact byte range within one block's flat text.
+    /// Surgical replacement of an exact character range within one block's flat text.
     /// The natural pair to <see cref="Grep"/>: pass the <see cref="TextMatch.EnclosingAnchor"/>'s
     /// id plus the <see cref="TextMatch.Span"/> coordinates to replace one specific match
     /// even when several identical needles share the same paragraph (the template-filling
@@ -1980,13 +2671,25 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            ApplyFragmentReplacement(element, synthetic, replace);
+            if (_trackedChanges == TrackedChangeMode.RenderInline)
+            {
+                ApplyFragmentReplacementTracked(
+                    element,
+                    synthetic,
+                    replace,
+                    _revisionAuthor ?? "docxodus",
+                    DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"));
+            }
+            else
+            {
+                ApplyFragmentReplacement(element, synthetic, replace);
+            }
             InvalidateProjectionCache();
             return new EditResult
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -2759,6 +3462,185 @@ public sealed class DocxSession : IDisposable
     }
 
     /// <summary>
+    /// Tracked-change counterpart to <see cref="ApplyFragmentReplacement"/>. Each selected
+    /// run slice becomes a formatting-preserving <c>w:r/w:delText</c> inside one or more
+    /// <c>w:del</c> envelopes, while the replacement is a single <c>w:r/w:t</c> inside
+    /// <c>w:ins</c> and inherits the first affected run's <c>w:rPr</c>. Runs are split at
+    /// the selection boundaries so untouched prefixes/suffixes remain ordinary text.
+    /// Zero-width siblings (bookmarks, comment ranges, note-reference runs, proofing markers)
+    /// are never moved into revision envelopes; when one separates selected runs it simply
+    /// splits the deletion into adjacent Word-style envelopes around that marker.
+    /// </summary>
+    private void ApplyFragmentReplacementTracked(
+        XElement blockElement,
+        TextMatch match,
+        string replace,
+        string author,
+        string date)
+    {
+        if (match.Fragments.Count == 0) return;
+
+        var runsByUnid = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        foreach (var run in InlineRuns(blockElement))
+        {
+            var unid = (string?)run.Attribute(PtOpenXml.Unid);
+            if (unid is not null) runsByUnid[unid] = run;
+        }
+
+        var deletedRuns = new List<XElement>(match.Fragments.Count);
+        XElement? insertedRun = null;
+
+        for (int i = 0; i < match.Fragments.Count; i++)
+        {
+            var fragment = match.Fragments[i];
+            if (!runsByUnid.TryGetValue(fragment.Unid, out var run))
+                throw new InvalidOperationException(
+                    $"tracked replacement run no longer exists: {fragment.Unid}");
+
+            var concat = RunText(run);
+            var start = fragment.SpanInElement.Start;
+            var len = fragment.SpanInElement.Length;
+            if (start < 0 || len <= 0 || start + len > concat.Length)
+                throw new InvalidOperationException(
+                    $"tracked replacement slice {start}+{len} is outside run text length {concat.Length}");
+
+            var before = concat[..start];
+            var removed = concat.Substring(start, len);
+            var after = concat[(start + len)..];
+
+            // Snapshot the original formatting before changing/reusing the live run.
+            var deletedRun = CloneRunWithRevisionText(run, W.delText, removed);
+            if (i == 0 && replace.Length > 0)
+                insertedRun = CloneRunWithRevisionText(run, W.t, replace);
+
+            var replacementNodes = new List<XElement>(4);
+            if (before.Length > 0)
+            {
+                SetRunText(run, before);
+                replacementNodes.Add(run);
+            }
+            else if (after.Length == 0 && HasNonTextRunContent(run))
+            {
+                // A text-bearing marker run is unusual but legal (notably note/comment
+                // references). Keep its zero-width payload exactly once when all w:t text
+                // was selected instead of dropping it with the old text.
+                SetRunText(run, null);
+                replacementNodes.Add(run);
+            }
+
+            replacementNodes.Add(deletedRun);
+
+            if (after.Length > 0)
+            {
+                if (before.Length == 0)
+                {
+                    SetRunText(run, after);
+                    replacementNodes.Add(run);
+                }
+                else
+                {
+                    replacementNodes.Add(CloneRunWithRevisionText(run, W.t, after));
+                }
+            }
+
+            run.ReplaceWith(replacementNodes);
+            deletedRuns.Add(deletedRun);
+        }
+
+        // Coalesce adjacent deleted slices under the same inline parent. This is the
+        // shape Word emits for a replacement spanning differently formatted runs:
+        // one w:del containing each original rPr-bearing run, followed by one w:ins.
+        // A semantic marker or container boundary naturally starts another envelope.
+        var deletionEnvelopes = new List<XElement>();
+        XElement? currentEnvelope = null;
+        foreach (var deletedRun in deletedRuns)
+        {
+            if (currentEnvelope is not null
+                && ReferenceEquals(currentEnvelope.Parent, deletedRun.Parent)
+                && ReferenceEquals(deletedRun.PreviousNode, currentEnvelope))
+            {
+                deletedRun.Remove();
+                currentEnvelope.Add(deletedRun);
+                continue;
+            }
+
+            currentEnvelope = CreateRevisionEnvelope(W.del, author, date);
+            deletedRun.AddBeforeSelf(currentEnvelope);
+            deletedRun.Remove();
+            currentEnvelope.Add(deletedRun);
+            deletionEnvelopes.Add(currentEnvelope);
+        }
+
+        if (insertedRun is null || deletionEnvelopes.Count == 0) return;
+
+        // Keep a replacement wholly inside its original hyperlink/SDT/smartTag/fldSimple.
+        // When every deletion envelope has that same parent, put the insertion after the
+        // final deletion (the canonical Word replacement order). A cross-container match
+        // inserts beside the first slice so it retains the first run's inline semantics.
+        var firstEnvelope = deletionEnvelopes[0];
+        var insertionAnchor = deletionEnvelopes.All(e => ReferenceEquals(e.Parent, firstEnvelope.Parent))
+            ? deletionEnvelopes[^1]
+            : firstEnvelope;
+        var insertionEnvelope = CreateRevisionEnvelope(W.ins, author, date);
+        insertionEnvelope.Add(insertedRun);
+        insertionAnchor.AddAfterSelf(insertionEnvelope);
+    }
+
+    private XElement CreateRevisionEnvelope(XName name, string author, string date) =>
+        new(name,
+            new XAttribute(W.id, NextRevisionId()),
+            new XAttribute(W.author, author),
+            new XAttribute(W.date, date));
+
+    /// <summary>Create a text-only run that retains the source run's formatting/rsid
+    /// attributes but gets its own internal Unid. <paramref name="textName"/> is
+    /// <c>w:t</c> for ordinary/inserted text and <c>w:delText</c> for deletions.</summary>
+    private static XElement CloneRunWithRevisionText(XElement source, XName textName, string text)
+    {
+        var clone = new XElement(W.r,
+            source.Attributes()
+                .Where(a => a.Name != PtOpenXml.Unid)
+                .Select(a => new XAttribute(a)),
+            source.Element(W.rPr) is { } rPr ? new XElement(rPr) : null,
+            new XElement(textName,
+                new XAttribute(XNamespace.Xml + "space", "preserve"),
+                text));
+        UnidHelper.AssignToSelfAndDescendants(clone);
+        return clone;
+    }
+
+    /// <summary>Replace a run's direct w:t sequence with one text node while retaining
+    /// rPr and every non-text child in place. Null removes text without adding an empty
+    /// node (used to preserve a zero-width marker run).</summary>
+    private static void SetRunText(XElement run, string? text)
+    {
+        var textNodes = run.Elements(W.t).ToList();
+        if (textNodes.Count > 0)
+        {
+            if (text is null)
+            {
+                foreach (var t in textNodes) t.Remove();
+                return;
+            }
+
+            var replacement = new XElement(W.t,
+                new XAttribute(XNamespace.Xml + "space", "preserve"),
+                text);
+            textNodes[0].ReplaceWith(replacement);
+            foreach (var t in textNodes.Skip(1)) t.Remove();
+            return;
+        }
+
+        if (text is not null)
+            run.Add(new XElement(W.t,
+                new XAttribute(XNamespace.Xml + "space", "preserve"),
+                text));
+    }
+
+    private static bool HasNonTextRunContent(XElement run) =>
+        run.Elements().Any(e => e.Name != W.rPr && e.Name != W.t);
+
+    /// <summary>
     /// When <see cref="DocxSessionSettings.SmartQuotes"/> is on, replace ASCII <c>"</c>
     /// and <c>'</c> with typographic curly quotes. Heuristic: open quote at the start
     /// of the string, after whitespace, or after an open-bracket-like character;
@@ -2897,16 +3779,51 @@ public sealed class DocxSession : IDisposable
         };
     }
 
-    public byte[] Save()
+    /// <summary>
+    /// Serialize the current document state. Anchor-id bookkeeping is stripped unless the session
+    /// was opened with <see cref="DocxSessionSettings.PersistAnchorIds"/>.
+    /// </summary>
+    public byte[] Save() => Save(_settings.PersistAnchorIds);
+
+    /// <summary>
+    /// Serialize with an explicit choice about the projector's <c>PtOpenXml:Unid</c> bookkeeping,
+    /// overriding <see cref="DocxSessionSettings.PersistAnchorIds"/> for this call.
+    /// </summary>
+    /// <param name="persistAnchorIds">
+    /// <c>true</c> keeps the Unid attributes in the output so a re-render of these bytes resolves to
+    /// the SAME anchors the live session holds. That is an internal round-trip contract, not a
+    /// document feature: the attributes are ~50 bytes each on every projected element (roughly 6x
+    /// the file size of a real document), and while Word and LibreOffice both ignore them, bytes
+    /// produced this way should not be handed to a user or written to disk as "the document".
+    /// <c>false</c> — what a save-to-disk wants — strips them.
+    /// </param>
+    /// <remarks>
+    /// The distinction exists because the two consumers genuinely differ: the browser editor's
+    /// remount re-renders saved bytes and needs id stability across that hop, while its
+    /// <c>save()</c> produces the file the user downloads. Making it a per-CALL choice rather than a
+    /// session-wide setting is what keeps one from contaminating the other.
+    /// </remarks>
+    public byte[] Save(bool persistAnchorIds)
     {
         ThrowIfDisposed();
 
-        if (_settings.PersistAnchorIds)
+        if (persistAnchorIds)
         {
+            // Flush every projected part's cached XDocument to its stream first.
+            // Ops mutate the cached XDocument only; historically the per-op
+            // projection rebuild flushed for them (scope.Part.PutXDocument in
+            // BuildAnchorIndex), but that flush is now conditional on Unid
+            // assignment — this path must not depend on it, or an op that changes
+            // content without creating a new Unid (e.g. SetPageNumbering) could
+            // serialize stale bytes.
+            foreach (var part in EnumerateProjectedParts())
+            {
+                if (part.GetXDocument().Root is not null) part.PutXDocument();
+            }
             _doc!.Save();
             _stream!.Flush();
             _stream.Position = 0;
-            return _stream.ToArray();
+            return ZipPackageOutputNormalizer.Normalize(_stream.ToArray());
         }
 
         // Strip the internal PtOpenXml:Unid attributes before serializing — they're
@@ -2933,7 +3850,7 @@ public sealed class DocxSession : IDisposable
             _doc!.Save();
             _stream!.Flush();
             _stream.Position = 0;
-            return _stream.ToArray();
+            return ZipPackageOutputNormalizer.Normalize(_stream.ToArray());
         }
         finally
         {
@@ -2995,6 +3912,11 @@ public sealed class DocxSession : IDisposable
         if (main.FootnotesPart is not null) yield return main.FootnotesPart;
         if (main.EndnotesPart is not null) yield return main.EndnotesPart;
         if (main.WordprocessingCommentsPart is not null) yield return main.WordprocessingCommentsPart;
+        // Comment-threading metadata parts: content is snapshot-scoped so reply/resolve writes
+        // and DeleteBlock/RemoveComment pruning are undoable; create/delete reconciliation is
+        // driven by DocumentSnapshot.CommentThreadingParts below.
+        if (main.WordprocessingCommentsExPart is not null) yield return main.WordprocessingCommentsExPart;
+        if (main.WordprocessingCommentsIdsPart is not null) yield return main.WordprocessingCommentsIdsPart;
         var annotationsPart = Internal.AnnotationsCustomXml.Find(_doc);
         if (annotationsPart is not null) yield return annotationsPart;
     }
@@ -3031,7 +3953,7 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            if (_settings.TrackedChanges == TrackedChangeMode.RenderInline)
+            if (_trackedChanges == TrackedChangeMode.RenderInline)
             {
                 ApplyReplaceTextTracked(element, parsed.Blocks);
             }
@@ -3046,7 +3968,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3087,7 +4009,7 @@ public sealed class DocxSession : IDisposable
             // body-level paragraph kinds. fn/en/cmt are structural definitions in
             // their own parts; "tracking" a definition deletion has no Word semantics,
             // so for those we always perform the structural delete.
-            if (_settings.TrackedChanges == TrackedChangeMode.RenderInline
+            if (_trackedChanges == TrackedChangeMode.RenderInline
                 && target.Anchor.Kind is "p" or "h" or "li")
             {
                 WrapRunsInDel(element);
@@ -3096,7 +4018,7 @@ public sealed class DocxSession : IDisposable
                 {
                     Success = true,
                     Modified = new[] { target.Anchor },
-                    Patch = ProjectScope(target),
+                    Patch = PatchFor(target),
                 };
             }
 
@@ -3109,10 +4031,24 @@ public sealed class DocxSession : IDisposable
                 var elementId = (string?)element.Attribute(W.id);
                 if (!string.IsNullOrEmpty(elementId))
                     RemoveCrossReferences(target.Anchor.Kind, elementId);
+
+                // For comments, also prune Word's threading metadata (commentsExtended /
+                // commentsIds entries keyed by the definition paragraphs' w14:paraId) so a
+                // removed comment leaves no dangling reply/resolve state. Lives here — not in
+                // RemoveComment — so the generic DeleteBlock path gets it too.
+                if (target.Anchor.Kind == "cmt")
+                {
+                    var paraIds = element.Elements(W.p)
+                        .Select(p => (string?)p.Attribute(W14.paraId))
+                        .Where(pid => !string.IsNullOrEmpty(pid))
+                        .Select(pid => pid!)
+                        .ToList();
+                    Internal.CommentOps.PruneThreadingMetadata(_doc!, paraIds);
+                }
             }
 
             // Collect descendant anchors before removal so the caller knows what's gone.
-            var index = Project().AnchorIndex;
+            var index = AnchorIndex();
             var removed = new List<Anchor> { target.Anchor };
             foreach (var d in element.Descendants())
             {
@@ -3130,7 +4066,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Removed = removed,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3270,8 +4206,8 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            var index = Project().AnchorIndex;
-            bool trackedChanges = _settings.TrackedChanges == TrackedChangeMode.RenderInline;
+            var index = AnchorIndex();
+            bool trackedChanges = _trackedChanges == TrackedChangeMode.RenderInline;
 
             if (trackedChanges)
             {
@@ -3305,7 +4241,7 @@ public sealed class DocxSession : IDisposable
                 {
                     Success = true,
                     Modified = modified,
-                    Patch = ProjectScope(anchorForPatchScope),
+                    Patch = PatchFor(anchorForPatchScope),
                 };
             }
 
@@ -3321,7 +4257,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Removed = removed,
-                Patch = ProjectScope(anchorForPatchScope),
+                Patch = PatchFor(anchorForPatchScope),
             };
         }
         catch (Exception ex)
@@ -3478,7 +4414,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = created,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3585,7 +4521,7 @@ public sealed class DocxSession : IDisposable
                 Success = true,
                 Modified = new[] { target.Anchor },
                 Created = new[] { secondAnchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3665,7 +4601,7 @@ public sealed class DocxSession : IDisposable
                 Success = true,
                 Modified = new[] { firstTarget.Anchor },
                 Removed = new[] { secondTarget.Anchor },
-                Patch = ProjectScope(firstTarget),
+                Patch = PatchFor(firstTarget),
             };
         }
         catch (Exception ex)
@@ -3756,7 +4692,7 @@ public sealed class DocxSession : IDisposable
             }
 
             InvalidateProjectionCache();
-            var freshIndex = Project().AnchorIndex;
+            var freshIndex = AnchorIndex();
             var created = new List<Anchor>();
             foreach (var unid in CollectUnids(parsedXml))
             {
@@ -3768,7 +4704,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = created,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3809,7 +4745,7 @@ public sealed class DocxSession : IDisposable
             }
 
             InvalidateProjectionCache();
-            var freshIndex = Project().AnchorIndex;
+            var freshIndex = AnchorIndex();
             var newUnids = CollectUnids(parsedXml).ToHashSet();
 
             // Classify by Unid set membership: the documented Get→mutate→Replace
@@ -3844,7 +4780,7 @@ public sealed class DocxSession : IDisposable
                 Removed = removed,
                 Created = created,
                 Modified = modified,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -3941,7 +4877,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4033,6 +4969,17 @@ public sealed class DocxSession : IDisposable
             SplitRunsAtOffset(element, actualSpan.Start);
             SplitRunsAtOffset(element, actualSpan.Start + actualSpan.Length);
 
+            var trackFormatChanges = _trackedChanges == TrackedChangeMode.RenderInline;
+            var revisionAuthor = _revisionAuthor ?? "docxodus";
+            // Every run touched by one ApplyFormat call belongs to the same user action.
+            // Give its per-run rPrChange markers one timestamp for coherent attribution
+            // and grouping. The value is monotonic at tick precision so two adjacent,
+            // same-author ApplyFormat calls remain independently selectable even when
+            // the wall clock would otherwise stamp them in the same second.
+            var revisionDate = trackFormatChanges
+                ? NextTrackedFormatRevisionDate()
+                : null;
+
             int consumed = 0;
             foreach (var run in InlineRuns(element).ToList())
             {
@@ -4041,7 +4988,10 @@ public sealed class DocxSession : IDisposable
                 int runEnd = consumed + runText.Length;
                 consumed = runEnd;
                 if (runEnd <= actualSpan.Start || runStart >= actualSpan.Start + actualSpan.Length) continue;
-                ApplyFormatToRun(run, op);
+                if (trackFormatChanges)
+                    ApplyFormatToRunTracked(run, op, revisionAuthor, revisionDate!);
+                else
+                    ApplyFormatToRun(run, op);
             }
 
             InvalidateProjectionCache();
@@ -4049,14 +4999,32 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
         {
             LastInternalError = ex;
-            _ = _history.PopForUndo();
+            var preOp = _history.PopForUndo();
+            if (preOp.ok) RestoreSnapshot(preOp.snapshot);
             return EditResult.Fail(EditErrorCode.InternalError, ex.Message, anchorId);
+        }
+    }
+
+    private string NextTrackedFormatRevisionDate()
+    {
+        while (true)
+        {
+            var observed = System.Threading.Interlocked.Read(ref _lastFormatRevisionTicks);
+            var now = DateTime.UtcNow.Ticks;
+            var next = now > observed ? now : observed + 1;
+            if (System.Threading.Interlocked.CompareExchange(
+                    ref _lastFormatRevisionTicks, next, observed) == observed)
+            {
+                return new DateTime(next, DateTimeKind.Utc).ToString(
+                    "yyyy-MM-ddTHH:mm:ss.fffffffZ",
+                    System.Globalization.CultureInfo.InvariantCulture);
+            }
         }
     }
 
@@ -4088,14 +5056,14 @@ public sealed class DocxSession : IDisposable
 
             InvalidateProjectionCache();
             // Anchor kind may have flipped (e.g., p → h); look it up in the fresh index.
-            var freshIndex = Project().AnchorIndex;
+            var freshIndex = AnchorIndex();
             var updated = AnchorForUnid(target.Unid, target.PartUri) ?? target.Anchor;
 
             return new EditResult
             {
                 Success = true,
                 Modified = new[] { updated },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4117,6 +5085,19 @@ public sealed class DocxSession : IDisposable
         "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
         "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
     };
+
+    /// <summary>Return the existing w:pPr child of <paramref name="name"/> (attributes intact),
+    /// or slot a new empty one in at its correct CT_PPr position.</summary>
+    private static XElement GetOrCreatePPrChild(XElement pPr, XName name)
+    {
+        var child = pPr.Element(name);
+        if (child is null)
+        {
+            child = new XElement(name);
+            SetPPrChildInOrder(pPr, child);
+        }
+        return child;
+    }
 
     /// <summary>Insert (replacing any existing) a w:pPr child at its correct CT_PPr position.</summary>
     private static void SetPPrChildInOrder(XElement pPr, XElement child)
@@ -4174,8 +5155,9 @@ public sealed class DocxSession : IDisposable
     }
 
     /// <summary>
-    /// Set paragraph-level formatting (alignment, indent delta, page-break-before) on the
-    /// paragraph the anchor names. Only the non-null fields of <paramref name="op"/> change.
+    /// Set paragraph-level formatting (alignment, indent delta, first-line/hanging indent,
+    /// before/after/line spacing, page-break-before, borders) on the paragraph the anchor
+    /// names. Only the non-null fields of <paramref name="op"/> change.
     /// </summary>
     public EditResult SetParagraphFormat(string anchorId, ParagraphFormatOp op)
     {
@@ -4188,6 +5170,17 @@ public sealed class DocxSession : IDisposable
 
         var element = target.Resolve(_doc!);
         if (element is null) return EditResult.Fail(EditErrorCode.AnchorNotFound, "element null", anchorId);
+
+        if (op.FirstLineIndent is not null && op.HangingIndent is not null)
+            return EditResult.Fail(EditErrorCode.InvalidParagraphFormat,
+                "firstLineIndent and hangingIndent are mutually exclusive (w:ind holds one or the other)", anchorId);
+        if (op.FirstLineIndent is < 0 || op.HangingIndent is < 0 ||
+            op.SpacingBefore is < 0 || op.SpacingAfter is < 0 || op.LineSpacing is < 0)
+            return EditResult.Fail(EditErrorCode.InvalidParagraphFormat,
+                "indent/spacing values are unsigned twips and must be >= 0", anchorId);
+        if (op.LineSpacingRule is not null && op.LineSpacing is null)
+            return EditResult.Fail(EditErrorCode.InvalidParagraphFormat,
+                "lineSpacingRule requires lineSpacing (w:lineRule qualifies w:line)", anchorId);
 
         _history.RecordPreOp(TakeSnapshot());
         try
@@ -4232,18 +5225,61 @@ public sealed class DocxSession : IDisposable
                 ind.SetAttributeValue(W.left, next);
             }
 
+            // firstLine/hanging share one w:ind slot in Word: writing either evicts the other
+            // (validation above already rejected an op carrying both).
+            if (op.FirstLineIndent is { } firstLine)
+            {
+                var ind = GetOrCreatePPrChild(pPr, W.ind);
+                ind.SetAttributeValue(W.firstLine, firstLine);
+                ind.SetAttributeValue(W.hanging, null);
+            }
+            if (op.HangingIndent is { } hanging)
+            {
+                var ind = GetOrCreatePPrChild(pPr, W.ind);
+                ind.SetAttributeValue(W.hanging, hanging);
+                ind.SetAttributeValue(W.firstLine, null);
+            }
+
+            if (op.SpacingBefore is not null || op.SpacingAfter is not null || op.LineSpacing is not null)
+            {
+                var spacing = GetOrCreatePPrChild(pPr, W.spacing);
+                // A direct beforeAutospacing/afterAutospacing flag makes Word ignore the explicit
+                // value, so writing one clears the matching flag — Word's own Paragraph dialog
+                // does the same when a typed value replaces "Auto".
+                if (op.SpacingBefore is { } before)
+                {
+                    spacing.SetAttributeValue(W.before, before);
+                    spacing.SetAttributeValue(W.beforeAutospacing, null);
+                }
+                if (op.SpacingAfter is { } after)
+                {
+                    spacing.SetAttributeValue(W.after, after);
+                    spacing.SetAttributeValue(W.afterAutospacing, null);
+                }
+                if (op.LineSpacing is { } line)
+                {
+                    spacing.SetAttributeValue(W.line, line);
+                    spacing.SetAttributeValue(W.lineRule, (op.LineSpacingRule ?? LineSpacingRule.Auto) switch
+                    {
+                        LineSpacingRule.Exact => "exact",
+                        LineSpacingRule.AtLeast => "atLeast",
+                        _ => "auto",
+                    });
+                }
+            }
+
             if (op.ClearBorders is true || op.TopBorder is not null || op.BottomBorder is not null)
                 ApplyParagraphBorders(pPr, op.TopBorder, op.BottomBorder, op.ClearBorders is true);
 
             InvalidateProjectionCache();
-            var freshIndex = Project().AnchorIndex;
+            var freshIndex = AnchorIndex();
             var updated = AnchorForUnid(target.Unid, target.PartUri) ?? target.Anchor;
 
             return new EditResult
             {
                 Success = true,
                 Modified = new[] { updated },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4302,7 +5338,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = new[] { created },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4509,7 +5545,7 @@ public sealed class DocxSession : IDisposable
                 WordprocessingMLUtil.EnsureEvenAndOddHeaders(main);
 
             InvalidateProjectionCache();
-            var index = Project().AnchorIndex;
+            var index = AnchorIndex();
             var created = new List<Anchor>();
             foreach (var p in paras)
             {
@@ -4523,7 +5559,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = created,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4539,13 +5575,27 @@ public sealed class DocxSession : IDisposable
     /// header/footer paragraph (e.g. one returned by <see cref="SetFooterText"/>), though any paragraph
     /// is accepted. <see cref="PageNumberField.CurrentPage"/> emits a <c>PAGE</c> field,
     /// <see cref="PageNumberField.TotalPages"/> a <c>NUMPAGES</c> field, both as a native Word complex
-    /// field (<c>fldChar</c>/<c>instrText</c>) with a cached "1" result. Center the number by setting the
+    /// field (<c>fldChar</c>/<c>instrText</c>) with a cached result. Center the number by setting the
     /// paragraph alignment (<see cref="SetParagraphFormat"/>) or by relying on the Header/Footer style's
     /// centre tab. Returns the affected paragraph anchor in <see cref="EditResult.Modified"/>.
     /// </summary>
-    public EditResult InsertPageNumberField(string anchorId, PageNumberField field = PageNumberField.CurrentPage)
+    /// <param name="format">
+    /// Optional per-field number format, written as the field's <c>\*</c> general-formatting switch
+    /// (<c>PAGE \* roman</c> → <c>i, ii, iii</c>). <c>null</c> — the default — emits a plain field,
+    /// which is what Word inserts and what follows the SECTION's format
+    /// (<see cref="SetPageNumbering"/>). Prefer the section setting for ordinary page numbering; a
+    /// switch here OVERRIDES it for this one field and keeps overriding it if the section later
+    /// changes. <see cref="NumberFormat.Bullet"/> is rejected.
+    /// </param>
+    public EditResult InsertPageNumberField(
+        string anchorId,
+        PageNumberField field = PageNumberField.CurrentPage,
+        NumberFormat? format = null)
     {
         if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+        if (format is { } f && !Internal.NumberFormats.IsPageNumberFormat(f))
+            return EditResult.Fail(EditErrorCode.InvalidPageNumbering,
+                $"{f} cannot format a page number", anchorId);
         var target = FindAnchor(anchorId);
         if (target is null)
             return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {anchorId}", anchorId);
@@ -4559,7 +5609,7 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            foreach (var r in BuildPageNumberFieldRuns(field))
+            foreach (var r in BuildPageNumberFieldRuns(field, format))
             {
                 UnidHelper.AssignToSelfAndDescendants(r);
                 element.Add(r);
@@ -4570,7 +5620,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4603,33 +5653,164 @@ public sealed class DocxSession : IDisposable
         }
     }
 
-    /// <summary>The runs of a native complex page-number field (PAGE / NUMPAGES) with a cached "1"
-    /// result — the form Word emits, so it renders and updates like a hand-authored field.</summary>
-    private static XElement[] BuildPageNumberFieldRuns(PageNumberField field)
+    /// <summary>The runs of a native complex page-number field (PAGE / NUMPAGES) with a cached
+    /// result — the form Word emits, so it renders and updates like a hand-authored field. With a
+    /// <paramref name="format"/> the instruction carries the <c>\*</c> general-formatting switch and
+    /// the cached result is page 1 rendered in that format, so a renderer that does not recompute
+    /// fields shows a number consistent with the switch instead of always "1".</summary>
+    private static XElement[] BuildPageNumberFieldRuns(PageNumberField field, NumberFormat? format)
     {
-        var instr = field == PageNumberField.TotalPages ? " NUMPAGES " : " PAGE ";
+        var name = field == PageNumberField.TotalPages ? "NUMPAGES" : "PAGE";
+        var instr = format is { } f && Internal.NumberFormats.ToFieldSwitch(f) is { } sw
+            ? $" {name} \\* {sw} "
+            : $" {name} ";
+        var cached = format is { } cf ? Internal.NumberFormats.Render(1, cf) : "1";
         return new[]
         {
             new XElement(W.r, new XElement(W.fldChar, new XAttribute(W.fldCharType, "begin"))),
             new XElement(W.r, new XElement(W.instrText, new XAttribute(XNamespace.Xml + "space", "preserve"), instr)),
             new XElement(W.r, new XElement(W.fldChar, new XAttribute(W.fldCharType, "separate"))),
-            new XElement(W.r, new XElement(W.t, "1")),
+            new XElement(W.r, new XElement(W.t, cached)),
             new XElement(W.r, new XElement(W.fldChar, new XAttribute(W.fldCharType, "end"))),
         };
     }
 
-    // Elements that FOLLOW w:titlePg in the CT_SectPr sequence; an insertion lands before the first
-    // of these (or at the end), keeping the sectPr schema-ordered (mirrors IrMarkupRenderer).
-    private static readonly XName[] SectPrAfterTitlePg =
-        { W.textDirection, W.bidi, W.rtlGutter, W.docGrid, W.printerSettings, W.sectPrChange };
+    // ─── Section page numbering (w:pgNumType, issue #277) ─────────────────────
+    //
+    // The section-level half of page numbering: which number the section starts at and which format
+    // its pages are numbered in. A plain PAGE field renders through this, so it — not the field —
+    // is the normal place to say "front matter is i, ii, iii and the body restarts at 1".
+    // Addressed by any body block in the target section, resolving the governing w:sectPr exactly
+    // as GetSectionInfo does.
 
-    private static void InsertSectPrTitlePg(XElement sectPr)
+    /// <summary>
+    /// Set the page-numbering properties (<c>w:pgNumType</c>) of the section that owns
+    /// <paramref name="anchorId"/> (any body block in that section). Null fields on
+    /// <paramref name="op"/> leave that attribute alone, so a caller can set the start without
+    /// disturbing the format and vice versa. Creates the element, and a trailing <c>w:sectPr</c>,
+    /// if absent. Idempotent.
+    /// </summary>
+    /// <remarks>
+    /// Applying values the section already has is a successful no-op that does NOT consume undo
+    /// history — a format dropdown firing on every selection must not evict the user's real edits
+    /// from the bounded ring (same reasoning as <see cref="EnsureHeaderFooterVisible"/>).
+    /// </remarks>
+    public EditResult SetPageNumbering(string anchorId, PageNumberingOp op)
     {
-        var titlePg = new XElement(W.titlePg);
-        var firstTail = sectPr.Elements().FirstOrDefault(e => SectPrAfterTitlePg.Contains(e.Name));
-        if (firstTail is null) sectPr.Add(titlePg);
-        else firstTail.AddBeforeSelf(titlePg);
+        if (op.Start is { } s && s < 0)
+            return EditResult.Fail(EditErrorCode.InvalidPageNumbering,
+                "page-number start cannot be negative", anchorId);
+        if (op.Format is { } f && !Internal.NumberFormats.IsPageNumberFormat(f))
+            return EditResult.Fail(EditErrorCode.InvalidPageNumbering,
+                $"{f} cannot format a page number", anchorId);
+
+        return EditSectionPageNumbering(anchorId, "SetPageNumbering", sectPr =>
+        {
+            var existing = sectPr.Element(W.pgNumType);
+            var start = op.Start?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var fmt = op.Format is { } pf ? Internal.NumberFormats.ToOoxml(pf) : null;
+
+            if (existing is not null
+                && (start is null || (string?)existing.Attribute(W.start) == start)
+                && (fmt is null || (string?)existing.Attribute(W.fmt) == fmt))
+                return false;
+            if (existing is null && start is null && fmt is null)
+                return false;
+
+            var pgNumType = existing;
+            if (pgNumType is null)
+            {
+                pgNumType = new XElement(W.pgNumType);
+                WordprocessingMLUtil.InsertSectPrChildInOrder(sectPr, pgNumType);
+            }
+            if (start is not null) pgNumType.SetAttributeValue(W.start, start);
+            if (fmt is not null) pgNumType.SetAttributeValue(W.fmt, fmt);
+            return true;
+        });
     }
+
+    /// <summary>
+    /// Remove the page-numbering setup written by <see cref="SetPageNumbering"/> from the section
+    /// that owns <paramref name="anchorId"/>: the section reverts to continuing the previous
+    /// section's numbering in Word's default <c>1, 2, 3</c> format.
+    /// </summary>
+    /// <remarks>
+    /// Narrowed to <c>w:start</c> and <c>w:fmt</c> — the chapter-numbering attributes
+    /// (<c>w:chapStyle</c>/<c>w:chapSep</c>), which this surface never writes, are preserved, and
+    /// the <c>w:pgNumType</c> element is removed only once nothing is left on it. A section with no
+    /// page numbering to clear is a successful no-op that consumes no undo history.
+    /// </remarks>
+    public EditResult ClearPageNumbering(string anchorId) =>
+        EditSectionPageNumbering(anchorId, "ClearPageNumbering", sectPr =>
+        {
+            var pgNumType = sectPr.Element(W.pgNumType);
+            if (pgNumType is null) return false;
+            var start = pgNumType.Attribute(W.start);
+            var fmt = pgNumType.Attribute(W.fmt);
+            if (start is null && fmt is null) return false;
+
+            start?.Remove();
+            fmt?.Remove();
+            // Only w:-namespaced attributes are CT_PageNumberType content; the element may also
+            // carry pt: bookkeeping (Unid), which must not keep an otherwise-empty element alive.
+            if (!pgNumType.Attributes().Any(a => a.Name.Namespace == W.w)) pgNumType.Remove();
+            return true;
+        });
+
+    /// <summary>
+    /// Shared body of the section page-numbering verbs: resolve a body anchor to its governing
+    /// <c>w:sectPr</c> (synthesizing the document-final one if the body has none, as
+    /// <see cref="SetHeaderText"/> does), then apply <paramref name="mutate"/>. The mutator returns
+    /// false when the document already says what was asked, and NOTHING is snapshotted in that case.
+    /// </summary>
+    private EditResult EditSectionPageNumbering(string anchorId, string opName, Func<XElement, bool> mutate)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+        var target = FindAnchor(anchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {anchorId}", anchorId);
+        if (target.Anchor.Scope != "body")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"{opName} requires a body block anchor (the section the page numbering belongs to)",
+                anchorId);
+        var element = target.Resolve(_doc!);
+        if (element is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", anchorId);
+        var body = element.AncestorsAndSelf(W.body).FirstOrDefault();
+        if (body is null)
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind, "anchor is not in the document body", anchorId);
+
+        var sectPr = Internal.BlockMetadataOps.FindGoverningSectPr(element);
+        var succeeded = new EditResult { Success = true, Modified = new[] { target.Anchor } };
+
+        // Decide on a detached COPY first. Returning before TakeSnapshot is what keeps a no-op out
+        // of the bounded undo ring — and it also stops a no-op from synthesizing a sectPr that the
+        // document did not ask for.
+        if (!mutate(sectPr is null ? new XElement(W.sectPr) : new XElement(sectPr)))
+            return succeeded;
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            if (sectPr is null)
+            {
+                sectPr = new XElement(W.sectPr);
+                body.Add(sectPr);
+            }
+            mutate(sectPr);
+            InvalidateProjectionCache();
+            return succeeded;
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            RestoreSnapshot(_history.PopForUndo().snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, anchorId);
+        }
+    }
+
+    private static void InsertSectPrTitlePg(XElement sectPr) =>
+        WordprocessingMLUtil.InsertSectPrChildInOrder(sectPr, new XElement(W.titlePg));
 
     // ─── Footnotes / endnotes ─────────────────────────────────────────────────
     //
@@ -4761,7 +5942,7 @@ public sealed class DocxSession : IDisposable
                 Success = true,
                 Created = created,
                 Modified = new[] { target.Anchor },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -4988,6 +6169,455 @@ public sealed class DocxSession : IDisposable
     private static string NoteReferenceStyleId(bool isFootnote) =>
         isFootnote ? "FootnoteReference" : "EndnoteReference";
 
+    // ─── Comments (issue #300) ───────────────────────────────────────────
+    //
+    // Native Word comment authoring, following the part-creation pattern the note ops above
+    // established: find-or-create the WordprocessingCommentsPart + the CommentText/
+    // CommentReference styles, bracket a character span with w:commentRangeStart/End, append
+    // the run-level w:commentReference, and add the w:comment definition. Mechanics live in
+    // Internal.CommentOps; part create/delete is undo/redo-reconciled by ReconcileCommentsPart.
+    //
+    // Editing a comment body needs no bespoke path beyond UpdateComment: comment paragraphs
+    // project as kind p, scope cmt, so ReplaceText already accepts them; DeleteBlock already
+    // removes a cmt definition together with its body-side marker triple.
+
+    /// <summary>
+    /// Add a <b>native Word comment</b> (a <c>w:comment</c> the Reviewing pane shows — not the
+    /// <see cref="AddAnnotation"/> overlay) on the paragraph named by <paramref name="anchorId"/>.
+    /// <paramref name="span"/> selects the commented character range; <c>null</c> comments the
+    /// whole block. Creates the <c>WordprocessingCommentsPart</c> and the <c>CommentText</c>/
+    /// <c>CommentReference</c> styles when absent. The comment body comes from
+    /// <paramref name="markdownPayload"/> (same subset as <see cref="InsertFootnote"/>).
+    /// <paramref name="date"/> is written only when provided, keeping output deterministic by
+    /// default; an Unspecified-kind value is treated as UTC. Returns the created definition
+    /// anchor (kind <c>cmt</c>) and its paragraph anchors (kind <c>p</c>, scope <c>cmt</c>) in
+    /// <see cref="EditResult.Created"/> so a caller can immediately
+    /// <see cref="UpdateComment"/>/<see cref="RemoveComment"/> it.
+    /// </summary>
+    /// <remarks>
+    /// Body paragraphs only (kind <c>p</c>/<c>h</c>/<c>li</c>, scope <c>body</c>) — Word has no
+    /// comments-on-comments, and v1 does not target header/footer/note stories. Spans are
+    /// single-block; the numeric <c>w:id</c> is never surfaced (comments are addressed by anchor).
+    /// </remarks>
+    public EditResult AddComment(
+        string anchorId, CharSpan? span, string author, string markdownPayload,
+        string? initials = null, DateTime? date = null)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+
+        var target = FindAnchor(anchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {anchorId}", anchorId);
+        if (target.Anchor.Kind is not ("p" or "h" or "li"))
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"AddComment requires a paragraph/heading/list-item anchor; got kind={target.Anchor.Kind}", anchorId);
+        if (target.Anchor.Scope != "body")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"AddComment requires a body paragraph anchor; got scope '{target.Anchor.Scope}'", anchorId);
+
+        var element = target.Resolve(_doc!);
+        if (element is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", anchorId);
+        var main = _doc!.MainDocumentPart;
+        if (main is null)
+            return EditResult.Fail(EditErrorCode.InternalError, "no main document part", anchorId);
+
+        var totalText = ParagraphText(element);
+        int spanStart, spanLength;
+        if (span.HasValue)
+        {
+            spanStart = span.Value.Start;
+            spanLength = span.Value.Length;
+            if (spanLength <= 0)
+                return EditResult.Fail(EditErrorCode.EmptyCommentSpan, "span length must be > 0", anchorId);
+            if (spanStart < 0 || spanStart + spanLength > totalText.Length)
+                return EditResult.Fail(EditErrorCode.OffsetOutOfRange,
+                    $"span [{spanStart},{spanStart + spanLength}) outside block of length {totalText.Length}", anchorId);
+        }
+        else
+        {
+            spanStart = 0;
+            spanLength = totalText.Length;
+            if (spanLength == 0)
+                return EditResult.Fail(EditErrorCode.EmptyCommentSpan, "block has no text to comment", anchorId);
+        }
+
+        // Parse the comment body BEFORE snapshotting so a malformed payload is a clean no-op
+        // (no part created, no undo entry pushed).
+        var paras = new List<XElement>();
+        if (!string.IsNullOrEmpty(markdownPayload))
+        {
+            var parsed = Internal.MarkdownPayloadParser.Parse(markdownPayload);
+            if (!parsed.Success)
+                return EditResult.Fail(parsed.Error!.Code, parsed.Error.Message, anchorId);
+            foreach (var block in parsed.Blocks)
+                paras.Add(BuildParagraphFromParsedBlock(block));
+        }
+        if (paras.Count == 0) paras.Add(new XElement(W.p));
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var part = Internal.CommentOps.EnsureCommentsPart(main);
+            Internal.StyleFactory.EnsureCommentStyles(_doc!);
+            var id = Internal.CommentOps.NextCommentId(main);
+            var idStr = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            // Body plumbing: bracket the span, then the reference run directly after the
+            // rangeEnd — the shape Word writes. Splits route through the same offset
+            // mechanism every other span op uses (AnnotationOps.SplitRunsForSpan).
+            var (startRun, endRun) = Internal.AnnotationOps.SplitRunsForSpan(element, spanStart, spanLength);
+            var rangeStart = new XElement(W.commentRangeStart, new XAttribute(W.id, idStr));
+            var rangeEnd = new XElement(W.commentRangeEnd, new XAttribute(W.id, idStr));
+            startRun.AddBeforeSelf(rangeStart);
+            endRun.AddAfterSelf(rangeEnd);
+            var refRun = Internal.CommentOps.BuildReferenceRun(id);
+            UnidHelper.AssignToSelfAndDescendants(refRun);
+            rangeEnd.AddAfterSelf(refRun);
+
+            // Definition.
+            Internal.CommentOps.ApplyCommentBodyStyle(paras);
+            var comment = new XElement(W.comment,
+                new XAttribute(W.id, idStr),
+                new XAttribute(W.author, author));
+            if (!string.IsNullOrEmpty(initials))
+                comment.SetAttributeValue(W.initials, initials);
+            if (date.HasValue)
+                comment.SetAttributeValue(W.date, Internal.CommentOps.FormatDate(date.Value));
+            foreach (var p in paras) comment.Add(p);
+            var root = part.GetXDocument().Root!;
+            root.Add(comment);
+            UnidHelper.AssignToSelfAndDescendants(comment);
+            part.PutXDocument();
+
+            InvalidateProjectionCache();
+
+            var created = new List<Anchor>();
+            var commentsPartUri = part.Uri.ToString();
+            if (AnchorForUnid((string?)comment.Attribute(PtOpenXml.Unid), commentsPartUri) is { } defAnchor)
+                created.Add(defAnchor);
+            foreach (var p in comment.Elements(W.p))
+                if (AnchorForUnid((string?)p.Attribute(PtOpenXml.Unid), commentsPartUri) is { } pa)
+                    created.Add(pa);
+
+            return new EditResult
+            {
+                Success = true,
+                Created = created,
+                Modified = new[] { target.Anchor },
+                Patch = PatchFor(target),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            RestoreSnapshot(_history.PopForUndo().snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, anchorId);
+        }
+    }
+
+    /// <summary>
+    /// Add a native Word <b>reply</b> to the comment addressed by
+    /// <paramref name="parentCommentAnchorId"/>. The reply receives its own
+    /// <c>w:comment</c> definition and marker id, adds an adjacent reference at the parent's
+    /// native thread anchor, and links to it through <c>w15:paraIdParent</c> in a find-or-created
+    /// <c>commentsExtended.xml</c>. A matching <c>commentsIds.xml</c> entry is also created for
+    /// both sides when absent. Metadata ids are allocated deterministically.
+    /// </summary>
+    /// <remarks>
+    /// The parent may itself be a reply. An orphaned definition with no live
+    /// <c>w:commentReference</c> cannot be replied to because it has no document position to
+    /// share. Returns the new definition and comment-body paragraph anchors in
+    /// <see cref="EditResult.Created"/>.
+    /// </remarks>
+    public EditResult AddCommentReply(
+        string parentCommentAnchorId, string author, string markdownPayload,
+        string? initials = null, DateTime? date = null)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+
+        var parentTarget = FindAnchor(parentCommentAnchorId);
+        if (parentTarget is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound,
+                $"anchor not found: {parentCommentAnchorId}", parentCommentAnchorId);
+        if (parentTarget.Anchor.Kind != "cmt")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"AddCommentReply requires a comment definition anchor (kind cmt); got kind={parentTarget.Anchor.Kind}",
+                parentCommentAnchorId);
+
+        var parentComment = parentTarget.Resolve(_doc!);
+        if (parentComment is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", parentCommentAnchorId);
+        var main = _doc!.MainDocumentPart;
+        if (main?.WordprocessingCommentsPart is null)
+            return EditResult.Fail(EditErrorCode.InternalError, "no comments part", parentCommentAnchorId);
+        var parentId = (string?)parentComment.Attribute(W.id);
+        if (string.IsNullOrEmpty(parentId))
+            return EditResult.Fail(EditErrorCode.InternalError,
+                "parent comment definition has no w:id", parentCommentAnchorId);
+        if (!Internal.CommentOps.HasCommentReference(main, parentId))
+            return EditResult.Fail(EditErrorCode.AnchorNotFound,
+                "parent comment definition has no live document reference", parentCommentAnchorId);
+
+        // Parse before snapshotting so malformed markdown is a clean no-op.
+        var paras = new List<XElement>();
+        if (!string.IsNullOrEmpty(markdownPayload))
+        {
+            var parsed = Internal.MarkdownPayloadParser.Parse(markdownPayload);
+            if (!parsed.Success)
+                return EditResult.Fail(parsed.Error!.Code, parsed.Error.Message, parentCommentAnchorId);
+            foreach (var block in parsed.Blocks)
+                paras.Add(BuildParagraphFromParsedBlock(block));
+        }
+        if (paras.Count == 0) paras.Add(new XElement(W.p));
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            Internal.StyleFactory.EnsureCommentStyles(_doc!);
+            var id = Internal.CommentOps.NextCommentId(main);
+            var idStr = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            // Word keeps range markers on the thread root; each reply adds only an adjacent
+            // reference and inherits that range through commentsExtended parentage.
+            var hostBlocks = Internal.CommentOps.InsertReplyReference(main, parentId, id);
+
+            Internal.CommentOps.ApplyCommentBodyStyle(paras);
+            var reply = new XElement(W.comment,
+                new XAttribute(W.id, idStr),
+                new XAttribute(W.author, author));
+            if (!string.IsNullOrEmpty(initials))
+                reply.SetAttributeValue(W.initials, initials);
+            if (date.HasValue)
+                reply.SetAttributeValue(W.date, Internal.CommentOps.FormatDate(date.Value));
+            foreach (var p in paras) reply.Add(p);
+            main.WordprocessingCommentsPart.GetXDocument().Root!.Add(reply);
+            UnidHelper.AssignToSelfAndDescendants(reply);
+
+            // Upgrade a flat parent only as far as needed: one extension/id entry for it and one
+            // for the reply. Existing thread/resolve metadata is preserved.
+            var parentParaId = Internal.CommentOps.EnsureThreadingMetadata(main, parentComment);
+            Internal.CommentOps.EnsureThreadingMetadata(main, reply,
+                parentParaId: parentParaId, resolved: false);
+
+            InvalidateProjectionCache();
+
+            var created = new List<Anchor>();
+            var commentsPartUri = main.WordprocessingCommentsPart.Uri.ToString();
+            if (AnchorForUnid((string?)reply.Attribute(PtOpenXml.Unid), commentsPartUri) is { } defAnchor)
+                created.Add(defAnchor);
+            foreach (var p in reply.Elements(W.p))
+                if (AnchorForUnid((string?)p.Attribute(PtOpenXml.Unid), commentsPartUri) is { } pa)
+                    created.Add(pa);
+
+            // The parent gains/participates in extension metadata, while every document-side
+            // reference host gains a new run. Report both semantic mutations; patch the first
+            // host because that is the rendered document block callers need to refresh.
+            var modified = new List<Anchor> { parentTarget.Anchor };
+            var seenModified = new HashSet<string>(StringComparer.Ordinal)
+            {
+                parentTarget.Anchor.Id,
+            };
+            string? patchHostAnchorId = null;
+            foreach (var hostBlock in hostBlocks)
+            {
+                if (AnchorForElement(hostBlock) is not { } anchor) continue;
+                patchHostAnchorId ??= anchor.Id;
+                if (seenModified.Add(anchor.Id)) modified.Add(anchor);
+            }
+            var patchTarget = patchHostAnchorId is null ? null : FindAnchor(patchHostAnchorId);
+
+            return new EditResult
+            {
+                Success = true,
+                Created = created,
+                Modified = modified,
+                Patch = patchTarget is null ? null : PatchFor(patchTarget),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            RestoreSnapshot(_history.PopForUndo().snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, parentCommentAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Mark a comment and its reply subtree resolved or reopened by setting <c>w15:done</c>. A flat
+    /// comment is upgraded in place: its last paragraph receives a deterministic
+    /// <c>w14:paraId</c>, and <c>commentsExtended.xml</c>/<c>commentsIds.xml</c> are
+    /// find-or-created. Existing reply parentage is preserved. The mutation is fully undoable,
+    /// including first-time part creation.
+    /// </summary>
+    public EditResult SetCommentResolved(string commentAnchorId, bool resolved)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+
+        var target = FindAnchor(commentAnchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {commentAnchorId}", commentAnchorId);
+        if (target.Anchor.Kind != "cmt")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"SetCommentResolved requires a comment definition anchor (kind cmt); got kind={target.Anchor.Kind}",
+                commentAnchorId);
+
+        var comment = target.Resolve(_doc!);
+        if (comment is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", commentAnchorId);
+        var main = _doc!.MainDocumentPart;
+        if (main?.WordprocessingCommentsPart is null)
+            return EditResult.Fail(EditErrorCode.InternalError, "no comments part", commentAnchorId);
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var rootParaId = Internal.CommentOps.EnsureThreadingMetadata(main, comment, resolved: resolved);
+
+            // Word treats resolution as a thread/subtree state. Walk paraIdParent edges so
+            // resolving a root also marks every reply, while resolving a nested reply affects
+            // only that reply and its descendants.
+            var exPart = main.WordprocessingCommentsExPart!;
+            var exEntries = exPart.GetXDocument().Root!
+                .Elements(Internal.CommentOps.W15 + "commentEx").ToList();
+            var affectedParaIds = new HashSet<string>(StringComparer.Ordinal) { rootParaId };
+            bool expanded;
+            do
+            {
+                expanded = false;
+                foreach (var entry in exEntries)
+                {
+                    var paraId = (string?)entry.Attribute(Internal.CommentOps.W15 + "paraId");
+                    var parentParaId = (string?)entry.Attribute(Internal.CommentOps.W15 + "paraIdParent");
+                    if (paraId is not null && parentParaId is not null
+                        && affectedParaIds.Contains(parentParaId) && affectedParaIds.Add(paraId))
+                        expanded = true;
+                }
+            } while (expanded);
+
+            foreach (var entry in exEntries.Where(e =>
+                         affectedParaIds.Contains((string?)e.Attribute(Internal.CommentOps.W15 + "paraId") ?? "")))
+                entry.SetAttributeValue(Internal.CommentOps.W15 + "done", resolved ? "1" : "0");
+            exPart.PutXDocument();
+
+            InvalidateProjectionCache();
+            var modified = new List<Anchor>();
+            foreach (var affectedComment in main.WordprocessingCommentsPart.GetXDocument().Root!
+                         .Elements(W.comment))
+            {
+                var paraId = (string?)affectedComment.Elements(W.p).LastOrDefault()?.Attribute(W14.paraId);
+                var unid = (string?)affectedComment.Attribute(PtOpenXml.Unid);
+                if (paraId is not null && unid is not null && affectedParaIds.Contains(paraId))
+                    modified.Add(new Anchor($"cmt:cmt:{unid}", "cmt", "cmt", unid));
+            }
+            return new EditResult
+            {
+                Success = true,
+                Modified = modified.Count == 0 ? new[] { target.Anchor } : modified,
+                Patch = PatchFor(target),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            RestoreSnapshot(_history.PopForUndo().snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, commentAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Replace a comment's <b>body text</b> with <paramref name="markdownPayload"/>, addressed by
+    /// its definition anchor (kind <c>cmt</c>, from <see cref="EditResult.Created"/> or the
+    /// projection's <c># Comments</c> tokens). The comment's identity attributes
+    /// (<c>w:id</c>/<c>w:author</c>/<c>w:initials</c>/<c>w:date</c>) are untouched. When the old
+    /// last paragraph carried a <c>w14:paraId</c> (a Word-threaded comment), the id is re-stamped
+    /// on the new last paragraph — <c>commentsExtended.xml</c> entries key on it, so a body edit
+    /// must not orphan Word's reply/resolve metadata.
+    /// </summary>
+    public EditResult UpdateComment(string commentAnchorId, string markdownPayload)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+
+        var target = FindAnchor(commentAnchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"anchor not found: {commentAnchorId}", commentAnchorId);
+        if (target.Anchor.Kind != "cmt")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"UpdateComment requires a comment definition anchor (kind cmt); got kind={target.Anchor.Kind}",
+                commentAnchorId);
+
+        var element = target.Resolve(_doc!);
+        if (element is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", commentAnchorId);
+        var main = _doc!.MainDocumentPart;
+        if (main?.WordprocessingCommentsPart is null)
+            return EditResult.Fail(EditErrorCode.InternalError, "no comments part", commentAnchorId);
+
+        // Parse BEFORE snapshotting so a malformed payload is a clean no-op.
+        var paras = new List<XElement>();
+        if (!string.IsNullOrEmpty(markdownPayload))
+        {
+            var parsed = Internal.MarkdownPayloadParser.Parse(markdownPayload);
+            if (!parsed.Success)
+                return EditResult.Fail(parsed.Error!.Code, parsed.Error.Message, commentAnchorId);
+            foreach (var block in parsed.Blocks)
+                paras.Add(BuildParagraphFromParsedBlock(block));
+        }
+        if (paras.Count == 0) paras.Add(new XElement(W.p));
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            Internal.StyleFactory.EnsureCommentStyles(_doc!);
+
+            var oldParas = element.Elements(W.p).ToList();
+            var preservedParaId = (string?)oldParas.LastOrDefault()?.Attribute(W14.paraId);
+
+            // Collect the outgoing paragraph anchors before removal.
+            var index = AnchorIndex();
+            var removed = new List<Anchor>();
+            foreach (var p in oldParas)
+            {
+                var unid = (string?)p.Attribute(PtOpenXml.Unid);
+                if (unid is null) continue;
+                foreach (var kv in index)
+                    if (kv.Value.Unid == unid)
+                        removed.Add(kv.Value.Anchor);
+            }
+
+            foreach (var p in oldParas) p.Remove();
+            Internal.CommentOps.ApplyCommentBodyStyle(paras);
+            foreach (var p in paras) element.Add(p);
+            if (preservedParaId is not null)
+                paras[paras.Count - 1].SetAttributeValue(W14.paraId, preservedParaId);
+            foreach (var p in paras) UnidHelper.AssignToSelfAndDescendants(p);
+            main.WordprocessingCommentsPart.PutXDocument();
+
+            InvalidateProjectionCache();
+
+            var created = new List<Anchor>();
+            var commentsPartUri = main.WordprocessingCommentsPart.Uri.ToString();
+            foreach (var p in element.Elements(W.p))
+                if (AnchorForUnid((string?)p.Attribute(PtOpenXml.Unid), commentsPartUri) is { } pa)
+                    created.Add(pa);
+
+            return new EditResult
+            {
+                Success = true,
+                Created = created,
+                Removed = removed,
+                Modified = new[] { target.Anchor },
+                Patch = PatchFor(target),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            RestoreSnapshot(_history.PopForUndo().snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, commentAnchorId);
+        }
+    }
+
     /// <summary>
     /// Insert <paramref name="newChild"/> into <paramref name="paragraph"/> at
     /// <paramref name="offset"/> characters into its text — before the first child that starts at
@@ -5099,7 +6729,7 @@ public sealed class DocxSession : IDisposable
             foreach (var p in cellParagraphs) PromoteHyperlinkRelationships(p);
 
             InvalidateProjectionCache();
-            var index = Project().AnchorIndex;
+            var index = AnchorIndex();
             var created = new List<Anchor>();
             foreach (var p in cellParagraphs)
             {
@@ -5112,7 +6742,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = created,
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -5200,7 +6830,7 @@ public sealed class DocxSession : IDisposable
     /// <summary>After a structural edit, resolve the freshly-projected anchors for the given paragraphs.</summary>
     private List<Anchor> ResolveAnchorsForParagraphs(IEnumerable<XElement> paras)
     {
-        var index = Project().AnchorIndex;
+        var index = AnchorIndex();
         var result = new List<Anchor>();
         foreach (var para in paras)
         {
@@ -5248,7 +6878,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = ResolveAnchorsForParagraphs(newParas),
-                Patch = ProjectScope(target!),
+                Patch = PatchFor(target!),
             };
         }
         catch (Exception ex)
@@ -5300,7 +6930,7 @@ public sealed class DocxSession : IDisposable
             {
                 Success = true,
                 Created = ResolveAnchorsForParagraphs(newParas),
-                Patch = ProjectScope(target!),
+                Patch = PatchFor(target!),
             };
         }
         catch (Exception ex)
@@ -5321,13 +6951,13 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            var index = Project().AnchorIndex;
+            var index = AnchorIndex();
             var removed = CellParagraphAnchorsIn(tr!);
             if (tbl!.Elements(W.tr).Count() <= 1) { foreach (var a in CellParagraphAnchorsIn(tbl)) if (!removed.Contains(a)) removed.Add(a); tbl.Remove(); }
             else tr!.Remove();
 
             InvalidateProjectionCache();
-            return new EditResult { Success = true, Removed = removed, Patch = ProjectScope(target!) };
+            return new EditResult { Success = true, Removed = removed, Patch = PatchFor(target!) };
         }
         catch (Exception ex)
         {
@@ -5347,7 +6977,7 @@ public sealed class DocxSession : IDisposable
         _history.RecordPreOp(TakeSnapshot());
         try
         {
-            var index = Project().AnchorIndex;
+            var index = AnchorIndex();
             var grid = tbl!.Element(W.tblGrid);
             int colCount = grid?.Elements(W.gridCol).Count() ?? tbl.Elements(W.tr).First().Elements(W.tc).Count();
 
@@ -5367,7 +6997,7 @@ public sealed class DocxSession : IDisposable
             }
 
             InvalidateProjectionCache();
-            return new EditResult { Success = true, Removed = removed, Patch = ProjectScope(target!) };
+            return new EditResult { Success = true, Removed = removed, Patch = PatchFor(target!) };
         }
         catch (Exception ex)
         {
@@ -5388,6 +7018,350 @@ public sealed class DocxSession : IDisposable
             if (AnchorForElement(para) is { } a) result.Add(a);
         }
         return result;
+    }
+
+    // ─── Table styling (issue #315 Stage A), addressed by a cell-paragraph anchor ─────────
+    //
+    // Localized w:tblPr / w:trPr / w:tcPr writes over the same rectangular-grid v1 model the
+    // row/column CRUD assumes. Cell merge (w:gridSpan/w:vMerge) is Stage B and needs its own
+    // design pass first.
+
+    // CT_TblPr / CT_TcPr / CT_TrPr / CT_TblBorders child schema order (local names), matching
+    // WordprocessingMLUtil's ordering tables.
+    private static readonly string[] TblPrChildOrder =
+    {
+        "tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize",
+        "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders",
+        "shd", "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription",
+    };
+
+    private static readonly string[] TcPrChildOrder =
+    {
+        "cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap",
+        "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark", "headers",
+    };
+
+    private static readonly string[] TrPrChildOrder =
+    {
+        "cnfStyle", "divId", "gridBefore", "gridAfter", "wBefore", "wAfter", "cantSplit",
+        "trHeight", "tblHeader", "tblCellSpacing", "jc", "hidden",
+    };
+
+    private static readonly string[] TblBordersEdgeOrder =
+    {
+        "top", "left", "start", "bottom", "right", "end", "insideH", "insideV",
+    };
+
+    /// <summary>Insert (replacing any existing) a child at its correct schema position per
+    /// <paramref name="order"/> — the generalized <see cref="SetPPrChildInOrder"/>.</summary>
+    private static void SetChildInOrder(XElement parent, XElement child, string[] order)
+    {
+        parent.Elements(child.Name).Remove();
+        int idx = Array.IndexOf(order, child.Name.LocalName);
+        XElement? after = null;
+        foreach (var e in parent.Elements())
+        {
+            int ei = Array.IndexOf(order, e.Name.LocalName);
+            if (ei >= 0 && ei < idx) after = e;
+            else if (ei >= idx) break;
+        }
+        if (after is null) parent.AddFirst(child);
+        else after.AddAfterSelf(child);
+    }
+
+    /// <summary>w:tblPr must be the table's first child.</summary>
+    private static XElement GetOrCreateTblPr(XElement tbl)
+    {
+        var tblPr = tbl.Element(W.tblPr);
+        if (tblPr is null) { tblPr = new XElement(W.tblPr); tbl.AddFirst(tblPr); }
+        return tblPr;
+    }
+
+    /// <summary>w:tcPr must be the cell's first child.</summary>
+    private static XElement GetOrCreateTcPr(XElement tc)
+    {
+        var tcPr = tc.Element(W.tcPr);
+        if (tcPr is null) { tcPr = new XElement(W.tcPr); tc.AddFirst(tcPr); }
+        return tcPr;
+    }
+
+    /// <summary>The shared "styling applied" result: the target anchor in Modified + a patch.</summary>
+    private EditResult TableStyleResult(AnchorTarget target)
+    {
+        InvalidateProjectionCache();
+        var updated = AnchorForUnid(target.Unid, target.PartUri) ?? target.Anchor;
+        return new EditResult
+        {
+            Success = true,
+            Modified = new[] { updated },
+            Patch = PatchFor(target),
+        };
+    }
+
+    /// <summary>
+    /// Retune the column widths of the table containing <paramref name="cellAnchorId"/> —
+    /// the post-insert counterpart of <see cref="TableInsertOptions.ColumnWidths"/>. Rewrites
+    /// <c>w:tblGrid</c> and every row's <c>w:tcW</c>, sizes the table to the widths' sum
+    /// (dxa) and pins <c>w:tblLayout</c> fixed, exactly as inserting with explicit widths
+    /// would. One positive twip value per column is required.
+    /// </summary>
+    public EditResult SetColumnWidths(string cellAnchorId, IReadOnlyList<int> widthsTwips)
+    {
+        if (ResolveCell(cellAnchorId, out _, out _, out _, out var tbl, out _, out var target) is { } err)
+            return err;
+
+        var grid = tbl!.Element(W.tblGrid);
+        int colCount = grid is not null
+            ? grid.Elements(W.gridCol).Count()
+            : tbl.Elements(W.tr).First().Elements(W.tc).Count();
+        if (widthsTwips is null || widthsTwips.Count != colCount || widthsTwips.Any(w => w <= 0))
+            return EditResult.Fail(EditErrorCode.InvalidTableStyling,
+                $"widths must list one positive twip value per column ({colCount}); got {widthsTwips?.Count ?? 0}",
+                cellAnchorId);
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            if (grid is null)
+            {
+                grid = new XElement(W.tblGrid);
+                var pr = tbl.Element(W.tblPr);
+                if (pr is not null) pr.AddAfterSelf(grid);
+                else tbl.AddFirst(grid);
+            }
+            grid.RemoveNodes();
+            foreach (var w in widthsTwips)
+                grid.Add(new XElement(W.gridCol, new XAttribute(W._w, w)));
+
+            foreach (var tr in tbl.Elements(W.tr))
+            {
+                var cells = tr.Elements(W.tc).ToList();
+                for (int c = 0; c < cells.Count && c < colCount; c++)
+                    SetChildInOrder(GetOrCreateTcPr(cells[c]),
+                        new XElement(W.tcW, new XAttribute(W._w, widthsTwips[c]), new XAttribute(W.type, "dxa")),
+                        TcPrChildOrder);
+            }
+
+            var tblPr = GetOrCreateTblPr(tbl);
+            SetChildInOrder(tblPr,
+                new XElement(W.tblW, new XAttribute(W._w, widthsTwips.Sum()), new XAttribute(W.type, "dxa")),
+                TblPrChildOrder);
+            SetChildInOrder(tblPr,
+                new XElement(W.tblLayout, new XAttribute(W.type, "fixed")),
+                TblPrChildOrder);
+
+            return TableStyleResult(target!);
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            _ = _history.PopForUndo();
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, cellAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Set the table-level borders (<c>w:tblPr/w:tblBorders</c>) of the table containing
+    /// <paramref name="cellAnchorId"/>. Only the edges named by <see cref="TableBorderSpec.Scope"/>
+    /// are written (as explicit edges, so style-inherited borders are overridden); the rest are
+    /// left untouched. Style "none" removes the targeted edges the way
+    /// <see cref="TableInsertOptions.Borderless"/> does. Cell-level <c>w:tcBorders</c>, where a
+    /// document has them, still win over these — v1 does not touch per-cell borders.
+    /// </summary>
+    public EditResult SetTableBorders(string cellAnchorId, TableBorderSpec? spec = null)
+    {
+        if (ResolveCell(cellAnchorId, out _, out _, out _, out var tbl, out _, out var target) is { } err)
+            return err;
+
+        var s = spec ?? new TableBorderSpec();
+        if (s.Size is < 0)
+            return EditResult.Fail(EditErrorCode.InvalidTableStyling,
+                "border size (eighths of a point) must be >= 0", cellAnchorId);
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var tblPr = GetOrCreateTblPr(tbl!);
+            var borders = tblPr.Element(W.tblBorders);
+            if (borders is null)
+            {
+                borders = new XElement(W.tblBorders);
+                SetChildInOrder(tblPr, borders, TblPrChildOrder);
+            }
+
+            var edges = s.Scope switch
+            {
+                TableBorderScope.Outside => new[] { W.top, W.left, W.bottom, W.right },
+                TableBorderScope.Inside => new[] { W.insideH, W.insideV },
+                _ => new[] { W.top, W.left, W.bottom, W.right, W.insideH, W.insideV },
+            };
+
+            bool none = string.Equals(s.Style, "none", StringComparison.OrdinalIgnoreCase);
+            foreach (var edgeName in edges)
+            {
+                var edge = none
+                    ? new XElement(edgeName, new XAttribute(W.val, "none"), new XAttribute(W.sz, 0),
+                        new XAttribute(W.space, 0), new XAttribute(W.color, "auto"))
+                    : new XElement(edgeName,
+                        new XAttribute(W.val, string.IsNullOrEmpty(s.Style) ? "single" : s.Style),
+                        new XAttribute(W.sz, s.Size ?? 4),
+                        new XAttribute(W.space, 0),
+                        new XAttribute(W.color, string.IsNullOrEmpty(s.Color) ? "auto" : s.Color));
+                SetChildInOrder(borders, edge, TblBordersEdgeOrder);
+            }
+
+            return TableStyleResult(target!);
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            _ = _history.PopForUndo();
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, cellAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Shade the cell containing <paramref name="cellAnchorId"/> — or, with
+    /// <see cref="TableShadingScope.Row"/>, every cell of its row (header-row banding).
+    /// <paramref name="fillColor"/> is a hex RRGGBB triplet (a leading '#' is tolerated) or
+    /// "auto"; null/empty removes the shading. Writes <c>w:tcPr/w:shd</c> with
+    /// <c>w:val="clear"</c>, Word's plain-fill idiom.
+    /// </summary>
+    public EditResult SetCellShading(string cellAnchorId, string? fillColor,
+        TableShadingScope scope = TableShadingScope.Cell)
+    {
+        if (ResolveCell(cellAnchorId, out _, out var tc, out var tr, out _, out _, out var target) is { } err)
+            return err;
+
+        bool clear = string.IsNullOrEmpty(fillColor);
+        string fill = "auto";
+        if (!clear)
+        {
+            fill = fillColor!.TrimStart('#');
+            if (!string.Equals(fill, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(fill, "^[0-9A-Fa-f]{6}$"))
+                    return EditResult.Fail(EditErrorCode.InvalidTableStyling,
+                        $"fill must be a hex RRGGBB triplet or \"auto\"; got '{fillColor}'", cellAnchorId);
+                fill = fill.ToUpperInvariant();
+            }
+            else fill = "auto";
+        }
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var cells = scope == TableShadingScope.Row ? tr!.Elements(W.tc).ToList() : new List<XElement> { tc! };
+            foreach (var cell in cells)
+            {
+                if (clear)
+                {
+                    cell.Element(W.tcPr)?.Elements(W.shd).Remove();
+                    continue;
+                }
+                SetChildInOrder(GetOrCreateTcPr(cell),
+                    new XElement(W.shd, new XAttribute(W.val, "clear"), new XAttribute(W.color, "auto"),
+                        new XAttribute(W.fill, fill)),
+                    TcPrChildOrder);
+            }
+
+            return TableStyleResult(target!);
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            _ = _history.PopForUndo();
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, cellAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Mark (or unmark) the row containing <paramref name="cellAnchorId"/> as a repeating
+    /// header row (<c>w:trPr/w:tblHeader</c>), so a multi-page table re-shows it on every page.
+    /// Word only honors the flag on a run of rows starting at the table's first row — setting
+    /// it elsewhere is legal but ignored by renderers.
+    /// </summary>
+    public EditResult SetRepeatHeaderRow(string cellAnchorId, bool repeat)
+        => SetTableRowOptions(cellAnchorId, new TableRowOptions { RepeatHeader = repeat });
+
+    /// <summary>
+    /// Set row-level layout properties for the row containing <paramref name="cellAnchorId"/>:
+    /// repeat-header (<c>w:tblHeader</c>), page-split policy (<c>w:cantSplit</c>), and explicit
+    /// height (<c>w:trHeight</c>). Null properties are left unchanged; height zero clears it.
+    /// </summary>
+    public EditResult SetTableRowOptions(string cellAnchorId, TableRowOptions? options = null)
+    {
+        if (ResolveCell(cellAnchorId, out _, out _, out var tr, out _, out _, out var target) is { } err)
+            return err;
+
+        var opts = options ?? new TableRowOptions();
+        if (opts.HeightTwips is < 0)
+            return EditResult.Fail(EditErrorCode.InvalidTableStyling,
+                "row height in twips must be >= 0", cellAnchorId);
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var trPr = tr!.Element(W.trPr);
+
+            if (opts.RepeatHeader is { } repeat)
+            {
+                if (repeat)
+                {
+                    if (trPr is null) { trPr = new XElement(W.trPr); tr.AddFirst(trPr); }
+                    SetChildInOrder(trPr, new XElement(W.tblHeader), TrPrChildOrder);
+                }
+                else
+                {
+                    trPr?.Elements(W.tblHeader).Remove();
+                }
+            }
+
+            if (opts.AllowBreakAcrossPages is { } allowBreak)
+            {
+                if (allowBreak)
+                    trPr?.Elements(W.cantSplit).Remove();
+                else
+                {
+                    if (trPr is null) { trPr = new XElement(W.trPr); tr.AddFirst(trPr); }
+                    SetChildInOrder(trPr, new XElement(W.cantSplit), TrPrChildOrder);
+                }
+            }
+
+            if (opts.HeightTwips is { } height)
+            {
+                if (height == 0)
+                    trPr?.Elements(W.trHeight).Remove();
+                else
+                {
+                    if (trPr is null) { trPr = new XElement(W.trPr); tr.AddFirst(trPr); }
+                    var rule = opts.HeightRule switch
+                    {
+                        TableRowHeightRule.Auto => "auto",
+                        TableRowHeightRule.Exact => "exact",
+                        _ => "atLeast",
+                    };
+                    SetChildInOrder(trPr,
+                        new XElement(W.trHeight,
+                            new XAttribute(W.val, height),
+                            new XAttribute(W.hRule, rule)),
+                        TrPrChildOrder);
+                }
+            }
+
+            // An emptied trPr is dropped entirely. Only element children matter: CT_TrPr has
+            // no schema attributes, and the in-memory tree may carry pt bookkeeping attributes
+            // (Unid) that Save() strips anyway.
+            if (trPr is not null && !trPr.HasElements) trPr.Remove();
+
+            return TableStyleResult(target!);
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            _ = _history.PopForUndo();
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, cellAnchorId);
+        }
     }
 
     public EditResult SetListLevel(string anchorId, int levelDelta)
@@ -5459,7 +7433,7 @@ public sealed class DocxSession : IDisposable
         {
             Success = true,
             Modified = new[] { target.Anchor },
-            Patch = ProjectScope(target),
+            Patch = PatchFor(target),
         };
     }
 
@@ -5498,21 +7472,36 @@ public sealed class DocxSession : IDisposable
         var target = FindAnchor(anchorId);
         if (target is null)
             return EditResult.Fail(EditErrorCode.AnchorNotFound, "anchor not found", anchorId);
-        if (target.Anchor.Kind != "li")
-            return EditResult.Fail(EditErrorCode.AnchorWrongKind, "RemoveListMembership requires list-item anchor", anchorId);
+        if (target.Anchor.Kind is not ("p" or "h" or "li"))
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                "RemoveListMembership requires a paragraph, heading, or list-item anchor", anchorId);
         var element = target.Resolve(_doc!);
         if (element is null) return EditResult.Fail(EditErrorCode.AnchorNotFound, "element null", anchorId);
 
+        var pPr = element.Element(W.pPr);
+        var directNumPr = pPr?.Element(W.numPr);
+        // Removing a direct numPr can expose numbering inherited from the paragraph style.
+        // Materialize Word's numId=0 sentinel in that case so the explicit removal wins over
+        // the style chain. This also lets callers create an unnumbered heading in documents
+        // whose Heading styles carry legal-outline numbering.
+        bool needsStyleOverride = ResolveStyleNumbering(element).numId is not null;
+
         _history.RecordPreOp(TakeSnapshot());
-        element.Element(W.pPr)?.Element(W.numPr)?.Remove();
+        directNumPr?.Remove();
+        if (needsStyleOverride)
+        {
+            if (pPr is null) { pPr = new XElement(W.pPr); element.AddFirst(pPr); }
+            SetPPrChildInOrder(pPr, new XElement(W.numPr,
+                new XElement(W.ilvl, new XAttribute(W.val, 0)),
+                new XElement(W.numId, new XAttribute(W.val, 0))));
+        }
         InvalidateProjectionCache();
-        var fresh = Project().AnchorIndex;
         var updated = AnchorForUnid(target.Unid, target.PartUri) ?? target.Anchor;
         return new EditResult
         {
             Success = true,
             Modified = new[] { updated },
-            Patch = ProjectScope(target),
+            Patch = PatchFor(target),
         };
     }
 
@@ -5545,8 +7534,7 @@ public sealed class DocxSession : IDisposable
             else
             {
                 if (pPr is null) { pPr = new XElement(W.pPr); element.AddFirst(pPr); }
-                var fmt = kind == ListFormat.Bullet ? NumberFormat.Bullet : NumberFormat.Decimal;
-                int numId = Internal.NumberingFactory.EnsureNumbering(_doc!, fmt);
+                int numId = Internal.NumberingFactory.EnsureNumbering(_doc!, kind);
                 int ilvl = (int?)pPr.Element(W.numPr)?.Element(W.ilvl)?.Attribute(W.val) ?? 0;
                 pPr.Element(W.numPr)?.Remove();
                 SetPPrChildInOrder(pPr, new XElement(W.numPr,
@@ -5555,13 +7543,13 @@ public sealed class DocxSession : IDisposable
             }
 
             InvalidateProjectionCache();
-            var freshIndex = Project().AnchorIndex;
+            var freshIndex = AnchorIndex();
             var updated = AnchorForUnid(target.Unid, target.PartUri) ?? target.Anchor;
             return new EditResult
             {
                 Success = true,
                 Modified = new[] { updated },
-                Patch = ProjectScope(target),
+                Patch = PatchFor(target),
             };
         }
         catch (Exception ex)
@@ -5570,6 +7558,273 @@ public sealed class DocxSession : IDisposable
             _ = _history.PopForUndo();
             return EditResult.Fail(EditErrorCode.InternalError, ex.Message, anchorId);
         }
+    }
+
+    /// <summary>
+    /// <see cref="ApplyListFormat"/> across a contiguous sibling run of paragraphs, from
+    /// <paramref name="firstAnchorId"/> to <paramref name="lastAnchorId"/> INCLUSIVE (they may
+    /// be the same anchor, and may be passed in either document order). Every member gets the
+    /// same shared <c>w:num</c> instance, so the numbering sequence stays intact — the per-item
+    /// op cannot guarantee that. One snapshot is recorded, so the whole range is a single
+    /// <see cref="Undo"/> step. Non-paragraph siblings inside the range (a table, an sdt) are
+    /// skipped — they cannot carry <c>w:numPr</c>. Each paragraph keeps its own <c>w:ilvl</c>,
+    /// so a nested run converts in place. <see cref="ListFormat.None"/> strips inline list
+    /// membership from every member.
+    /// </summary>
+    public EditResult ApplyListFormatRange(string firstAnchorId, string lastAnchorId, ListFormat kind)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+        var firstTarget = FindAnchor(firstAnchorId);
+        if (firstTarget is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"first anchor not found: {firstAnchorId}", firstAnchorId);
+        var lastTarget = FindAnchor(lastAnchorId);
+        if (lastTarget is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, $"last anchor not found: {lastAnchorId}", lastAnchorId);
+        if (firstTarget.Anchor.Kind is not ("p" or "h" or "li"))
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"ApplyListFormatRange requires paragraph anchors; first kind={firstTarget.Anchor.Kind}", firstAnchorId);
+        if (lastTarget.Anchor.Kind is not ("p" or "h" or "li"))
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                $"ApplyListFormatRange requires paragraph anchors; last kind={lastTarget.Anchor.Kind}", lastAnchorId);
+        if (firstTarget.Anchor.Scope != lastTarget.Anchor.Scope)
+            return EditResult.Fail(EditErrorCode.AnchorsNotAdjacent,
+                $"ApplyListFormatRange anchors must live in the same package part; first={firstTarget.Anchor.Scope} last={lastTarget.Anchor.Scope}",
+                firstAnchorId);
+
+        var firstElement = firstTarget.Resolve(_doc!);
+        var lastElement = lastTarget.Resolve(_doc!);
+        if (firstElement is null || lastElement is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "element resolved null", firstAnchorId);
+        if (firstElement.Parent != lastElement.Parent)
+            return EditResult.Fail(EditErrorCode.AnchorsNotAdjacent,
+                "ApplyListFormatRange anchors must share a direct parent (no spanning into nested containers)",
+                firstAnchorId);
+
+        // Normalize order: same parent is established, so if `last` is not a following sibling
+        // of `first`, the caller passed them reversed — swap rather than erroring.
+        if (firstElement != lastElement && !firstElement.ElementsAfterSelf().Contains(lastElement))
+            (firstElement, lastElement) = (lastElement, firstElement);
+
+        // The w:p members of the run, first..last inclusive, with their unids captured pre-op
+        // so the post-op anchors (kind may flip p↔li) can be reported in Modified.
+        var members = new List<XElement>();
+        for (var cursor = firstElement; cursor is not null; cursor = cursor.ElementsAfterSelf().FirstOrDefault())
+        {
+            if (cursor.Name == W.p) members.Add(cursor);
+            if (cursor == lastElement) break;
+        }
+        var memberUnids = members.Select(m => (string?)m.Attribute(PtOpenXml.Unid)).ToList();
+        var partUri = firstTarget.PartUri;
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            if (kind == ListFormat.None)
+            {
+                foreach (var member in members)
+                    member.Element(W.pPr)?.Element(W.numPr)?.Remove();
+            }
+            else
+            {
+                // One find-or-create up front — every member points at the SAME numId.
+                int numId = Internal.NumberingFactory.EnsureNumbering(_doc!, kind);
+                foreach (var member in members)
+                {
+                    var pPr = member.Element(W.pPr);
+                    if (pPr is null) { pPr = new XElement(W.pPr); member.AddFirst(pPr); }
+                    int ilvl = (int?)pPr.Element(W.numPr)?.Element(W.ilvl)?.Attribute(W.val) ?? 0;
+                    pPr.Element(W.numPr)?.Remove();
+                    SetPPrChildInOrder(pPr, new XElement(W.numPr,
+                        new XElement(W.ilvl, new XAttribute(W.val, ilvl)),
+                        new XElement(W.numId, new XAttribute(W.val, numId))));
+                }
+            }
+
+            InvalidateProjectionCache();
+            _ = AnchorIndex();
+            var modified = new List<Anchor>();
+            foreach (var unid in memberUnids)
+            {
+                if (unid is not null && AnchorForUnid(unid, partUri) is { } updated)
+                    modified.Add(updated);
+            }
+            return new EditResult
+            {
+                Success = true,
+                Modified = modified,
+                Patch = PatchFor(firstTarget),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            var preOp = _history.PopForUndo();
+            if (preOp.ok) RestoreSnapshot(preOp.snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, firstAnchorId);
+        }
+    }
+
+    /// <summary>
+    /// Restart (or seed) the anchored list item's numbering at <paramref name="value"/> — Word's
+    /// <em>Set Numbering Value… → Set value to</em> (issue #314). Writes a
+    /// <c>w:lvlOverride[@w:ilvl]/w:startOverride[@w:val]</c> on a DEDICATED <c>w:num</c> instance:
+    /// the item's current num is cloned (never mutated — it may be shared, and the numbering part
+    /// is not snapshotted for undo), and the anchored paragraph plus every FOLLOWING paragraph of
+    /// the same numbering instance in the part is repointed at the clone. An anchored item
+    /// mid-sequence therefore splits the sequence exactly like Word: earlier items keep their
+    /// numbers, the anchored item shows <paramref name="value"/>, and the tail continues from it.
+    /// Style-derived members get a direct <c>w:numPr</c> materialized (ilvl preserved), the same
+    /// way <see cref="SetListLevel"/> does. Undo restores every repointed paragraph.
+    /// </summary>
+    public EditResult SetListStartOverride(string anchorId, int value)
+    {
+        if (value < 0)
+            return EditResult.Fail(EditErrorCode.InvalidListStartValue,
+                $"list start value cannot be negative (got {value})", anchorId);
+        return ApplyListStartOverride(anchorId, value);
+    }
+
+    /// <summary>
+    /// Remove the numbering restart from the anchored item's list sequence — the inverse of
+    /// <see cref="SetListStartOverride"/>. EVERY paragraph of the same numbering instance in the
+    /// part (before and after the anchor — they move together, so relative continuation is
+    /// preserved) is repointed at a clone of the instance WITHOUT the
+    /// <c>w:startOverride</c> at the item's level; the sequence reverts to the abstract
+    /// definition's own <c>w:start</c>. A sequence with no override at the item's level is a
+    /// successful no-op that consumes no undo history.
+    /// </summary>
+    public EditResult ClearListStartOverride(string anchorId) =>
+        ApplyListStartOverride(anchorId, null);
+
+    /// <summary>Shared engine for <see cref="SetListStartOverride"/> (split the sequence at the
+    /// anchor onto a clone carrying the override) and <see cref="ClearListStartOverride"/>
+    /// (move the whole sequence onto a clone without it).</summary>
+    private EditResult ApplyListStartOverride(string anchorId, int? value)
+    {
+        if (_disposed) return EditResult.Fail(EditErrorCode.SessionDisposed, "session disposed");
+        var target = FindAnchor(anchorId);
+        if (target is null)
+            return EditResult.Fail(EditErrorCode.AnchorNotFound, "anchor not found", anchorId);
+        if (target.Anchor.Kind != "li")
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                "SetListStartOverride requires a list-item anchor", anchorId);
+        var element = target.Resolve(_doc!);
+        if (element is null) return EditResult.Fail(EditErrorCode.AnchorNotFound, "element null", anchorId);
+
+        var (numId, ilvl) = EffectiveNumberingOf(element);
+        // numId 0 is OOXML for "numbering removed" — not an instance a start override can target.
+        if (numId is null or 0)
+            return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                "no numPr on this paragraph or its style", anchorId);
+
+        // Clearing a sequence that has no override at this level is a no-op; return BEFORE
+        // TakeSnapshot so it cannot evict real edits from the bounded undo ring.
+        if (value is null && Internal.NumberingFactory.GetStartOverride(_doc!, numId.Value, ilvl) is null)
+            return new EditResult { Success = true, Modified = new[] { target.Anchor } };
+
+        _history.RecordPreOp(TakeSnapshot());
+        try
+        {
+            var newNumId = Internal.NumberingFactory.CloneNumWithStartOverride(_doc!, numId.Value, ilvl, value);
+            if (newNumId is null)
+            {
+                _ = _history.PopForUndo();
+                return EditResult.Fail(EditErrorCode.AnchorWrongKind,
+                    $"numbering instance {numId} is not defined in the numbering part", anchorId);
+            }
+
+            // Repoint the sequence: for a set, the anchored paragraph and everything after it
+            // (the split Word performs); for a clear, every member (the whole sequence moves).
+            var partRoot = element.AncestorsAndSelf().Last();
+            var repointedUnids = new List<string?>();
+            bool reached = false;
+            foreach (var p in partRoot.Descendants(W.p))
+            {
+                if (p == element) reached = true;
+                if (value is not null && !reached) continue;
+                var (pNumId, pIlvl) = EffectiveNumberingOf(p);
+                if (pNumId != numId) continue;
+                RepointListInstance(p, pIlvl, newNumId.Value);
+                repointedUnids.Add((string?)p.Attribute(PtOpenXml.Unid));
+            }
+
+            // Flush the body mutation to the part stream immediately — same WASM typed-DOM /
+            // XDocument divergence rationale as SetListLevel.
+            (ResolvePart(target.PartUri) ?? _doc!.MainDocumentPart!).PutXDocument();
+            ClearListNumberingAnnotations();
+            InvalidateProjectionCache();
+            _ = AnchorIndex();
+            var modified = new List<Anchor>();
+            foreach (var unid in repointedUnids)
+            {
+                if (unid is not null && AnchorForUnid(unid, target.PartUri) is { } updated)
+                    modified.Add(updated);
+            }
+            return new EditResult
+            {
+                Success = true,
+                Modified = modified,
+                Patch = PatchFor(target),
+            };
+        }
+        catch (Exception ex)
+        {
+            LastInternalError = ex;
+            var preOp = _history.PopForUndo();
+            if (preOp.ok) RestoreSnapshot(preOp.snapshot);
+            return EditResult.Fail(EditErrorCode.InternalError, ex.Message, anchorId);
+        }
+    }
+
+    /// <summary>
+    /// The effective <c>(numId, ilvl)</c> of a paragraph: a direct <c>w:numPr</c> wins per
+    /// attribute (its <c>w:numId</c>/<c>w:ilvl</c> each fall back to the pStyle chain via
+    /// <see cref="ResolveStyleNumbering"/> when the child is absent). <c>(null, 0)</c> when
+    /// neither contributes a numId.
+    /// </summary>
+    private (int? numId, int ilvl) EffectiveNumberingOf(XElement paragraph)
+    {
+        var numPr = paragraph.Element(W.pPr)?.Element(W.numPr);
+        var directNumId = (int?)numPr?.Element(W.numId)?.Attribute(W.val);
+        var directIlvl = (int?)numPr?.Element(W.ilvl)?.Attribute(W.val);
+        if (directNumId is not null) return (directNumId, directIlvl ?? 0);
+        var (styleNumId, styleIlvl) = ResolveStyleNumbering(paragraph);
+        return (styleNumId, directIlvl ?? styleIlvl);
+    }
+
+    /// <summary>
+    /// Strip the <see cref="ListItemRetriever"/> annotations (<c>ListItemInfo</c> /
+    /// <c>LevelNumbers</c> / <c>ContinuationInfo</c>) a previous projection stamped on the live
+    /// paragraphs. The retriever re-initializes only paragraphs WITHOUT a <c>ListItemInfo</c>
+    /// annotation, so a numbering mutation after a projection would otherwise keep serving the
+    /// stale counter vectors — the visible numbers would not restart until save/reopen.
+    /// </summary>
+    private void ClearListNumberingAnnotations()
+    {
+        foreach (var part in EnumerateProjectedParts())
+        {
+            var root = part.GetXDocument().Root;
+            if (root is not null) ListItemRetriever.ClearAnnotations(root);
+        }
+    }
+
+    /// <summary>Point <paramref name="paragraph"/>'s numbering at <paramref name="newNumId"/>,
+    /// keeping its effective <paramref name="ilvl"/> — editing the direct <c>w:numPr</c> in place
+    /// when one carries a <c>w:numId</c>, else materializing one (the style-derived case).</summary>
+    private void RepointListInstance(XElement paragraph, int ilvl, int newNumId)
+    {
+        var pPr = paragraph.Element(W.pPr);
+        var numPr = pPr?.Element(W.numPr);
+        if (numPr?.Element(W.numId) is { } numIdEl)
+        {
+            numIdEl.SetAttributeValue(W.val, newNumId);
+            return;
+        }
+        if (pPr is null) { pPr = new XElement(W.pPr); paragraph.AddFirst(pPr); }
+        pPr.Element(W.numPr)?.Remove();
+        SetPPrChildInOrder(pPr, new XElement(W.numPr,
+            new XElement(W.ilvl, new XAttribute(W.val, ilvl)),
+            new XElement(W.numId, new XAttribute(W.val, newNumId))));
     }
 
     // ─── Tier E: annotations ────────────────────────────────────────────
@@ -5689,7 +7944,7 @@ public sealed class DocxSession : IDisposable
     /// </summary>
     private Anchor? CanonicalizeAnchorByUnid(string unid)
     {
-        var idx = Project().AnchorIndex;
+        var idx = AnchorIndex();
         return idx.Values.FirstOrDefault(t => t.Unid == unid)?.Anchor;
     }
 
@@ -5800,7 +8055,11 @@ public sealed class DocxSession : IDisposable
 
     // ─── Internal mutation helpers (used by tier methods landing in later phases) ───
 
-    internal void InvalidateProjectionCache() => _cachedProjection = null;
+    internal void InvalidateProjectionCache()
+    {
+        _cachedProjection = null;
+        _cachedAnchorIndex = null;
+    }
 
     /// <summary>
     /// A per-part XML snapshot covering every part the projector / mutation ops walk.
@@ -5816,10 +8075,16 @@ public sealed class DocxSession : IDisposable
     /// content is read back from <see cref="Parts"/> by URI when a part must be re-created.</param>
     /// <param name="NoteParts">The same, for the footnotes/endnotes parts, which
     /// InsertFootnote/InsertEndnote create on a document that had no notes.</param>
+    /// <param name="CommentParts">The same, for the comments part (0 or 1 entries), which
+    /// AddComment creates on a document that had no comments.</param>
+    /// <param name="CommentThreadingParts">The same, for commentsExtended/commentsIds, which
+    /// AddCommentReply/SetCommentResolved create when upgrading a flat comment.</param>
     internal sealed record DocumentSnapshot(
         System.Collections.Generic.IReadOnlyList<(string PartUri, XDocument Xml)> Parts,
         System.Collections.Generic.IReadOnlyList<(string RelId, bool IsHeader, string PartUri)> HeaderFooterParts,
-        System.Collections.Generic.IReadOnlyList<(string RelId, bool IsFootnote, string PartUri)> NoteParts);
+        System.Collections.Generic.IReadOnlyList<(string RelId, bool IsFootnote, string PartUri)> NoteParts,
+        System.Collections.Generic.IReadOnlyList<(string RelId, string PartUri)> CommentParts,
+        System.Collections.Generic.IReadOnlyList<(string RelId, bool IsCommentsEx, string PartUri)> CommentThreadingParts);
 
     internal DocumentSnapshot TakeSnapshot()
     {
@@ -5829,6 +8094,8 @@ public sealed class DocxSession : IDisposable
 
         var hfParts = new System.Collections.Generic.List<(string, bool, string)>();
         var noteParts = new System.Collections.Generic.List<(string, bool, string)>();
+        var commentParts = new System.Collections.Generic.List<(string, string)>();
+        var commentThreadingParts = new System.Collections.Generic.List<(string, bool, string)>();
         var main = _doc!.MainDocumentPart;
         if (main is not null)
         {
@@ -5838,8 +8105,16 @@ public sealed class DocxSession : IDisposable
                 noteParts.Add((main.GetIdOfPart(main.FootnotesPart), true, main.FootnotesPart.Uri.ToString()));
             if (main.EndnotesPart is not null)
                 noteParts.Add((main.GetIdOfPart(main.EndnotesPart), false, main.EndnotesPart.Uri.ToString()));
+            if (main.WordprocessingCommentsPart is not null)
+                commentParts.Add((main.GetIdOfPart(main.WordprocessingCommentsPart), main.WordprocessingCommentsPart.Uri.ToString()));
+            if (main.WordprocessingCommentsExPart is not null)
+                commentThreadingParts.Add((main.GetIdOfPart(main.WordprocessingCommentsExPart), true,
+                    main.WordprocessingCommentsExPart.Uri.ToString()));
+            if (main.WordprocessingCommentsIdsPart is not null)
+                commentThreadingParts.Add((main.GetIdOfPart(main.WordprocessingCommentsIdsPart), false,
+                    main.WordprocessingCommentsIdsPart.Uri.ToString()));
         }
-        return new DocumentSnapshot(parts, hfParts, noteParts);
+        return new DocumentSnapshot(parts, hfParts, noteParts, commentParts, commentThreadingParts);
     }
 
     internal void RestoreSnapshot(DocumentSnapshot snapshot)
@@ -5869,12 +8144,16 @@ public sealed class DocxSession : IDisposable
             // Same reconcile for the footnotes/endnotes parts, which InsertFootnote/InsertEndnote
             // create on a document that had no notes.
             ReconcileNoteParts(main, snapshot, byUri);
+            // And for the comments part, which AddComment creates on a document that had no comments.
+            ReconcileCommentsPart(main, snapshot, byUri);
+            // Reply/resolve can introduce commentsExtended/commentsIds; reconcile their topology
+            // after restoring the base comments part.
+            ReconcileCommentThreadingParts(main, snapshot, byUri);
         }
 
         // The annotations CustomXmlPart is reconciled the same way (its own factory) — see
         // EnumerateProjectedPartsForSnapshot for why AddCustomXmlPart(CustomXml) is unsafe for
         // non-annotation custom-xml parts (wrong content type, no CustomXmlPropertiesPart partner).
-        // CommentsPart is still content-only (no op adds/removes it).
         if (main is not null)
         {
             var annotationsPart = Internal.AnnotationsCustomXml.Find(_doc);
@@ -5976,6 +8255,72 @@ public sealed class DocxSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// The <see cref="ReconcileNoteParts"/> twin for the comments part: delete a part created
+    /// since <paramref name="snapshot"/> (undo of the AddComment that introduced comments) and
+    /// re-create one the live document has since lost (redo), keeping the original relationship
+    /// id. Content for a part present in both is restored by URI in <see cref="RestoreSnapshot"/>.
+    /// </summary>
+    private static void ReconcileCommentsPart(
+        MainDocumentPart main, DocumentSnapshot snapshot,
+        System.Collections.Generic.Dictionary<string, XDocument> byUri)
+    {
+        var snapByRel = new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (relId, partUri) in snapshot.CommentParts)
+            snapByRel[relId] = partUri;
+
+        var live = new System.Collections.Generic.Dictionary<string, OpenXmlPart>(StringComparer.Ordinal);
+        if (main.WordprocessingCommentsPart is not null)
+            live[main.GetIdOfPart(main.WordprocessingCommentsPart)] = main.WordprocessingCommentsPart;
+
+        foreach (var kv in live)
+            if (!snapByRel.ContainsKey(kv.Key))
+                main.DeletePart(kv.Value);
+
+        foreach (var kv in snapByRel)
+        {
+            if (live.ContainsKey(kv.Key)) continue;
+            if (!byUri.TryGetValue(kv.Value, out var xml)) continue;
+            var np = main.AddNewPart<WordprocessingCommentsPart>(kv.Key);
+            np.PutXDocument(new XDocument(xml));
+        }
+    }
+
+    /// <summary>
+    /// Create/delete reconciliation for <c>commentsExtended.xml</c> and
+    /// <c>commentsIds.xml</c>. These used to be content-only snapshot parts because no session op
+    /// authored them; AddCommentReply/SetCommentResolved can now create either/both, so undo must
+    /// remove those parts and redo must restore their original relationship ids and XML.
+    /// </summary>
+    private static void ReconcileCommentThreadingParts(
+        MainDocumentPart main, DocumentSnapshot snapshot,
+        System.Collections.Generic.Dictionary<string, XDocument> byUri)
+    {
+        var snapByRel = new System.Collections.Generic.Dictionary<string, (bool IsCommentsEx, string PartUri)>(StringComparer.Ordinal);
+        foreach (var (relId, isCommentsEx, partUri) in snapshot.CommentThreadingParts)
+            snapByRel[relId] = (isCommentsEx, partUri);
+
+        var live = new System.Collections.Generic.Dictionary<string, OpenXmlPart>(StringComparer.Ordinal);
+        if (main.WordprocessingCommentsExPart is not null)
+            live[main.GetIdOfPart(main.WordprocessingCommentsExPart)] = main.WordprocessingCommentsExPart;
+        if (main.WordprocessingCommentsIdsPart is not null)
+            live[main.GetIdOfPart(main.WordprocessingCommentsIdsPart)] = main.WordprocessingCommentsIdsPart;
+
+        foreach (var kv in live)
+            if (!snapByRel.ContainsKey(kv.Key))
+                main.DeletePart(kv.Value);
+
+        foreach (var kv in snapByRel)
+        {
+            if (live.ContainsKey(kv.Key)) continue;
+            if (!byUri.TryGetValue(kv.Value.PartUri, out var xml)) continue;
+            OpenXmlPart np = kv.Value.IsCommentsEx
+                ? main.AddNewPart<WordprocessingCommentsExPart>(kv.Key)
+                : main.AddNewPart<WordprocessingCommentsIdsPart>(kv.Key);
+            np.PutXDocument(new XDocument(xml));
+        }
+    }
+
     internal int NextRevisionId() => System.Threading.Interlocked.Increment(ref _revisionCounter);
 
     private void ThrowIfDisposed()
@@ -5985,12 +8330,27 @@ public sealed class DocxSession : IDisposable
 
     // ─── Mutation helpers (shared across tiers) ───────────────────────────
 
+    /// <summary>
+    /// The per-op patch, or <c>null</c> when <see cref="DocxSessionSettings.EmitMarkdownPatch"/>
+    /// is off — every mutation's <c>Patch =</c> site routes through here so the opt-out
+    /// cannot be missed by a new op.
+    /// </summary>
+    private MarkdownPatch? PatchFor(AnchorTarget target) =>
+        _settings.EmitMarkdownPatch ? ProjectScope(target) : null;
+
     internal MarkdownPatch ProjectScope(AnchorTarget target)
     {
         // Phase 3 implementation: re-project the whole document. The patch contract
         // (smallest enclosing block) is honored by ScopeAnchorId; the markdown payload
         // is the full projection until we optimize this in a later phase.
+        //
+        // Every Patch site runs AFTER the op's InvalidateProjectionCache, so the fresh
+        // projection built here IS the post-op state — cache it. Without this, a
+        // default-settings caller pays this Convert per op AND a second index build on
+        // the next op's FindAnchor.
         var fresh = WmlToMarkdownConverter.Convert(_doc!, _settings.ProjectionSettings);
+        _cachedProjection = fresh;
+        _cachedAnchorIndex = null;
         return new MarkdownPatch(target.Anchor.Id, fresh.Markdown);
     }
 
@@ -6088,7 +8448,7 @@ public sealed class DocxSession : IDisposable
 
     private void ApplyReplaceTextTracked(XElement paragraph, IReadOnlyList<Internal.ParsedBlock> blocks)
     {
-        var author = _settings.RevisionAuthor ?? "docxodus";
+        var author = _revisionAuthor ?? "docxodus";
         var date = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
         // Note references (footnote/endnote) are zero-width, semantically-significant
@@ -6146,7 +8506,7 @@ public sealed class DocxSession : IDisposable
 
     private void WrapRunsInDel(XElement element)
     {
-        var author = _settings.RevisionAuthor ?? "docxodus";
+        var author = _revisionAuthor ?? "docxodus";
         var date = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
         foreach (var run in element.Elements(W.r).ToList())
         {
@@ -6190,7 +8550,7 @@ public sealed class DocxSession : IDisposable
         }
         if (rPr.Element(W.del) is null)
         {
-            var author = _settings.RevisionAuthor ?? "docxodus";
+            var author = _revisionAuthor ?? "docxodus";
             var date = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
             rPr.Add(new XElement(W.del,
                 new XAttribute(W.id, NextRevisionId()),
@@ -6207,7 +8567,7 @@ public sealed class DocxSession : IDisposable
     /// </summary>
     private void MarkTableAsTrackedDeleted(XElement table)
     {
-        var author = _settings.RevisionAuthor ?? "docxodus";
+        var author = _revisionAuthor ?? "docxodus";
         var date = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
         foreach (var row in table.Elements(W.tr))
@@ -6373,6 +8733,197 @@ public sealed class DocxSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// Apply a run-format mutation using Word's native tracked-format representation:
+    /// the run keeps its new properties while <c>w:rPr/w:rPrChange/w:rPr</c> stores
+    /// the old properties for reject. A run may carry only one direct rPrChange. When
+    /// it already has one, preserve that marker (including its original baseline and
+    /// attribution) and fold the new formatting into the same pending revision; replacing
+    /// its baseline with the intermediate format would make reject-all stop halfway.
+    /// </summary>
+    private void ApplyFormatToRunTracked(
+        XElement run, FormatOp op, string revisionAuthor, string revisionDate)
+    {
+        var originalRPr = run.Element(W.rPr);
+        var originalRPrClone = originalRPr is null ? null : new XElement(originalRPr);
+        var oldProperties = SnapshotRunPropertiesForRevision(originalRPr);
+
+        // rPrChange is the final CT_RPr child. Detach it while ApplyFormatToRun edits
+        // properties (several setters append) and re-append it below. Taking only the
+        // first also prevents malformed duplicate markers from becoming nested/stacked.
+        var existingChanges = originalRPr?.Elements(W.rPrChange).ToList()
+            ?? new List<XElement>();
+        foreach (var change in existingChanges) change.Remove();
+        var existingChange = existingChanges.FirstOrDefault();
+        var archivedProperties = existingChange is null
+            ? null
+            : SnapshotRunPropertiesForRevision(existingChange.Element(W.rPr));
+
+        try
+        {
+            ApplyFormatToRun(run, op);
+        }
+        catch
+        {
+            RestoreRunProperties(run, originalRPrClone);
+            throw;
+        }
+
+        var currentRPr = run.Element(W.rPr)!;
+        var newProperties = SnapshotRunPropertiesForRevision(currentRPr);
+        bool changed = !RunPropertiesEquivalentForRevision(oldProperties, newProperties);
+
+        if (archivedProperties is not null
+            && RunPropertiesEquivalentForRevision(archivedProperties, newProperties))
+        {
+            // Editing a pending format change back to its archived baseline resolves
+            // that portion of the change. Keeping rPrChange here would leave a phantom
+            // revision whose accept and reject results are identical. Reuse the stored
+            // baseline XML so lexical-only differences do not survive as document churn.
+            RestoreRunProperties(run,
+                archivedProperties.HasElements
+                    || archivedProperties.Attributes().Any(a => !a.IsNamespaceDeclaration)
+                    ? archivedProperties
+                    : null);
+            return;
+        }
+
+        if (!changed)
+        {
+            // A no-op must not manufacture a format revision OR normalize/reorder the
+            // caller's existing XML as a side effect. Put the exact rPr back.
+            RestoreRunProperties(run, originalRPrClone);
+            return;
+        }
+
+        // ApplyFormatToRun historically appends several properties. Once rPrChange makes
+        // schema validity externally observable, normalize the changed outer rPr to the
+        // canonical CT_RPr order before placing the revision marker last.
+        var orderedRPr = (XElement)WordprocessingMLUtil.WmlOrderElementsPerStandard(currentRPr);
+        currentRPr.ReplaceNodes(orderedRPr.Nodes());
+
+        if (existingChange is not null)
+        {
+            currentRPr.Add(existingChange);
+            return;
+        }
+
+        currentRPr.Add(new XElement(W.rPrChange,
+            new XAttribute(W.id, NextRevisionId()),
+            new XAttribute(W.author, revisionAuthor),
+            new XAttribute(W.date, revisionDate),
+            oldProperties));
+    }
+
+    /// <summary>
+    /// Clone the direct run properties suitable for the inner payload of rPrChange.
+    /// Existing change markup is deliberately excluded (CT_RPrOriginal cannot contain
+    /// another rPrChange), as is projector-only Unid bookkeeping.
+    /// </summary>
+    private static XElement SnapshotRunPropertiesForRevision(XElement? rPr)
+    {
+        if (rPr is null) return new XElement(W.rPr);
+
+        var snapshot = new XElement(rPr);
+        snapshot.Descendants(W.rPrChange).Remove();
+        foreach (var element in snapshot.DescendantsAndSelf())
+            element.Attributes()
+                .Where(a => a.Name.Namespace == PtOpenXml.pt)
+                .Remove();
+        return snapshot;
+    }
+
+    /// <summary>Compare run properties by their schema order and normalize the lexical
+    /// true spellings of the on/off toggles ApplyFormat writes as bare elements, bare
+    /// underline as <c>single</c>, and canonical lexical forms for color/half-point
+    /// values. This keeps semantically identical writes (for example
+    /// <c>w:b w:val="true"</c> → <c>w:b</c>, <c>w:u</c> →
+    /// <c>w:u w:val="single"</c>, or remove/re-add of an unchanged color) out of the
+    /// review pane.</summary>
+    private static bool RunPropertiesEquivalentForRevision(XElement left, XElement right)
+    {
+        static XElement Normalize(XElement source)
+        {
+            var ordered = (XElement)WordprocessingMLUtil.WmlOrderElementsPerStandard(source);
+            foreach (var name in new[] { W.b, W.i, W.strike })
+            {
+                foreach (var property in ordered.Elements(name).ToList())
+                {
+                    var value = (string?)property.Attribute(W.val);
+                    if (value is null || value is "1"
+                        || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                        || value.Equals("on", StringComparison.OrdinalIgnoreCase))
+                    {
+                        property.Attribute(W.val)?.Remove();
+                    }
+                    else if (value is "0"
+                        || value.Equals("false", StringComparison.OrdinalIgnoreCase)
+                        || value.Equals("off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        property.Remove();
+                    }
+                }
+            }
+
+            foreach (var underline in ordered.Elements(W.u).ToList())
+            {
+                var value = (string?)underline.Attribute(W.val);
+                if (string.IsNullOrEmpty(value)
+                    || value.Equals("single", StringComparison.OrdinalIgnoreCase))
+                {
+                    underline.SetAttributeValue(W.val, "single");
+                }
+                else if (value.Equals("none", StringComparison.OrdinalIgnoreCase))
+                {
+                    underline.Remove();
+                }
+            }
+
+            foreach (var vertAlign in ordered.Elements(W.vertAlign).ToList())
+            {
+                var value = (string?)vertAlign.Attribute(W.val);
+                if (value is not null
+                    && value.Equals("baseline", StringComparison.OrdinalIgnoreCase))
+                {
+                    vertAlign.Remove();
+                }
+            }
+
+            foreach (var color in ordered.Elements(W.color))
+            {
+                var value = (string?)color.Attribute(W.val);
+                if (value is null) continue;
+                if (value.Equals("auto", StringComparison.OrdinalIgnoreCase))
+                    color.SetAttributeValue(W.val, "auto");
+                else if (value.Length == 6 && value.All(Uri.IsHexDigit))
+                    color.SetAttributeValue(W.val, value.ToUpperInvariant());
+            }
+
+            foreach (var name in new[] { W.sz, W.szCs })
+            {
+                foreach (var size in ordered.Elements(name))
+                {
+                    var value = (string?)size.Attribute(W.val);
+                    if (uint.TryParse(value, System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                    {
+                        size.SetAttributeValue(W.val, parsed.ToString(
+                            System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                }
+            }
+            return ordered;
+        }
+
+        return XNode.DeepEquals(Normalize(left), Normalize(right));
+    }
+
+    private static void RestoreRunProperties(XElement run, XElement? snapshot)
+    {
+        run.Element(W.rPr)?.Remove();
+        if (snapshot is not null) run.AddFirst(snapshot);
+    }
+
     internal static XElement BuildParagraphFromParsedBlock(Internal.ParsedBlock block)
     {
         var p = new XElement(W.p);
@@ -6389,6 +8940,12 @@ public sealed class DocxSession : IDisposable
                 {
                     int level = (int)block.Kind - (int)Internal.ParserBlockKind.Heading1 + 1;
                     pPr.Add(new XElement(W.pStyle, new XAttribute(W.val, $"Heading{level}")));
+                    // A document may attach legal-outline numbering to its Heading style.
+                    // Markdown headings are explicit unnumbered blocks; numId=0 prevents the
+                    // inherited prefix from unexpectedly changing the inserted text.
+                    pPr.Add(new XElement(W.numPr,
+                        new XElement(W.ilvl, new XAttribute(W.val, 0)),
+                        new XElement(W.numId, new XAttribute(W.val, 0))));
                     break;
                 }
             case Internal.ParserBlockKind.Quote:
@@ -6437,7 +8994,8 @@ public sealed class DocxSession : IDisposable
                 || styleId.Equals("Title", StringComparison.OrdinalIgnoreCase)
                 || styleId.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)))
             return "h";
-        if (pPr?.Element(W.numPr) is not null) return "li";
+        var directNumId = (int?)pPr?.Element(W.numPr)?.Element(W.numId)?.Attribute(W.val);
+        if (directNumId is not null && directNumId != 0) return "li";
         return "p";
     }
 

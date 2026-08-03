@@ -74,15 +74,39 @@ internal static class Dispatcher
             DocxSessionJson.ParseHeaderFooterKind(Str(args, "kind")), Str(args, "markdown")),
         "insert_page_number_field" => DocxSessionOps.InsertPageNumberField(
             Handle(args), Str(args, "anchorId"),
-            DocxSessionJson.ParsePageNumberField(Str(args, "field"))),
+            DocxSessionJson.ParsePageNumberField(Str(args, "field")),
+            DocxSessionJson.ParseNumberFormatOrNull(OptStr(args, "format"))),
         "ensure_header_footer_visible" => DocxSessionOps.EnsureHeaderFooterVisible(
             Handle(args), Str(args, "anchorId"),
             DocxSessionJson.ParseHeaderFooterKind(Str(args, "kind"))),
+        "set_page_numbering" => DocxSessionOps.SetPageNumbering(
+            Handle(args), Str(args, "anchorId"), ParsePageNumberingOp(args, "op")),
+        "clear_page_numbering" => DocxSessionOps.ClearPageNumbering(
+            Handle(args), Str(args, "anchorId")),
 
         "insert_footnote" => DocxSessionOps.InsertFootnote(
             Handle(args), Str(args, "anchorId"), Int(args, "characterOffset"), Str(args, "markdown")),
         "insert_endnote" => DocxSessionOps.InsertEndnote(
             Handle(args), Str(args, "anchorId"), Int(args, "characterOffset"), Str(args, "markdown")),
+
+        "add_comment" => DocxSessionOps.AddComment(
+            Handle(args), Str(args, "anchorId"), ParseOptionalSpan(args, "span"),
+            Str(args, "author"), OptStr(args, "initials"), OptStr(args, "date"), Str(args, "markdown")),
+        "add_comment_reply" => DocxSessionOps.AddCommentReply(
+            Handle(args), Str(args, "parentAnchorId"), Str(args, "author"),
+            OptStr(args, "initials"), OptStr(args, "date"), Str(args, "markdown")),
+        "update_comment" => DocxSessionOps.UpdateComment(
+            Handle(args), Str(args, "anchorId"), Str(args, "markdown")),
+        "set_comment_resolved" => DocxSessionOps.SetCommentResolved(
+            Handle(args), Str(args, "anchorId"),
+            OptBool(args, "resolved") ?? throw new FormatException("args missing boolean \"resolved\"")),
+        "remove_comment" => DocxSessionOps.RemoveComment(
+            Handle(args), Str(args, "anchorId")),
+        "list_comments" => DocxSessionOps.ListComments(Handle(args)),
+
+        "list_revisions" => DocxSessionOps.ListRevisions(Handle(args)),
+        "accept_revision" => DocxSessionOps.AcceptRevision(Handle(args), Str(args, "revisionId")),
+        "reject_revision" => DocxSessionOps.RejectRevision(Handle(args), Str(args, "revisionId")),
 
         "apply_format" => DocxSessionOps.ApplyFormat(
             Handle(args), Str(args, "anchorId"), ParseOptionalSpan(args, "span"), ParseFormatOp(args, "op")),
@@ -90,9 +114,20 @@ internal static class Dispatcher
             Handle(args), Str(args, "anchorId"), Str(args, "substring"), ParseFormatOp(args, "op")),
         "set_paragraph_style" => DocxSessionOps.SetParagraphStyle(
             Handle(args), Str(args, "anchorId"), Str(args, "styleId")),
+        "set_paragraph_format" => DocxSessionOps.SetParagraphFormat(
+            Handle(args), Str(args, "anchorId"), ParseParagraphFormatOp(args, "op")),
         "set_list_level" => DocxSessionOps.SetListLevel(
             Handle(args), Str(args, "anchorId"), Int(args, "levelDelta")),
         "remove_list_membership" => DocxSessionOps.RemoveListMembership(
+            Handle(args), Str(args, "anchorId")),
+        "apply_list_format" => DocxSessionOps.ApplyListFormat(
+            Handle(args), Str(args, "anchorId"), DocxSessionJson.ParseListFormat(OptStr(args, "listFormat"))),
+        "apply_list_format_range" => DocxSessionOps.ApplyListFormatRange(
+            Handle(args), Str(args, "firstAnchorId"), Str(args, "lastAnchorId"),
+            DocxSessionJson.ParseListFormat(OptStr(args, "listFormat"))),
+        "set_list_start_override" => DocxSessionOps.SetListStartOverride(
+            Handle(args), Str(args, "anchorId"), Int(args, "value")),
+        "clear_list_start_override" => DocxSessionOps.ClearListStartOverride(
             Handle(args), Str(args, "anchorId")),
 
         "replace_cell_content" => DocxSessionOps.ReplaceCellContent(
@@ -158,6 +193,9 @@ internal static class Dispatcher
         "undo" => DocxSessionOps.Undo(Handle(args)) ? "true" : "false",
         "redo" => DocxSessionOps.Redo(Handle(args)) ? "true" : "false",
 
+        "set_tracked_changes" => SetTrackedChanges(args),
+        "set_revision_author" => SetRevisionAuthor(args),
+
         _ => throw new UnknownOpException(op),
     };
 
@@ -194,9 +232,29 @@ internal static class Dispatcher
         return "null";
     }
 
+    private static string SetTrackedChanges(JsonElement args)
+    {
+        DocxSessionOps.SetTrackedChanges(Handle(args),
+            DocxSessionJson.ParseTrackedChangeMode(Str(args, "mode")));
+        return "null";
+    }
+
+    private static string SetRevisionAuthor(JsonElement args)
+    {
+        string? author = args.TryGetProperty("author", out var a) && a.ValueKind == JsonValueKind.String
+            ? a.GetString()
+            : null;
+        DocxSessionOps.SetRevisionAuthor(Handle(args), author);
+        return "null";
+    }
+
     private static string Save(JsonElement args)
     {
-        var bytes = DocxSessionOps.Save(Handle(args));
+        // Tri-state: absent → the session's open-time persistAnchorIds setting; explicit
+        // true/false overrides it for this save only (mirrors docxodus-mcp's docxodus_save).
+        var bytes = OptBool(args, "persistAnchorIds") is { } persist
+            ? DocxSessionOps.Save(Handle(args), persist)
+            : DocxSessionOps.Save(Handle(args));
         return "{\"docxB64\":" + DocxSessionJson.JsonString(Convert.ToBase64String(bytes)) + "}";
     }
 
@@ -360,6 +418,26 @@ internal static class Dispatcher
         return args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : fallback;
     }
 
+    private static string? OptStr(JsonElement args, string name)
+    {
+        if (args.ValueKind != JsonValueKind.Object) return null;
+        return args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    }
+
+    private static bool? OptBool(JsonElement args, string name)
+    {
+        if (args.ValueKind != JsonValueKind.Object) return null;
+        return args.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
+            ? v.GetBoolean() : null;
+    }
+
+    private static PageNumberingOp ParsePageNumberingOp(JsonElement args, string name)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var op))
+            return new PageNumberingOp();
+        return DocxSessionJson.ParsePageNumberingOp(op);
+    }
+
     private static Position ParsePos(JsonElement args, string name) =>
         DocxSessionJson.ParsePos(Str(args, name));
 
@@ -377,6 +455,13 @@ internal static class Dispatcher
         if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var op) || op.ValueKind != JsonValueKind.Object)
             return new FormatOp();
         return DocxSessionJson.ParseFormatOp(op.GetRawText());
+    }
+
+    private static ParagraphFormatOp ParseParagraphFormatOp(JsonElement args, string name)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var op) || op.ValueKind != JsonValueKind.Object)
+            return new ParagraphFormatOp();
+        return DocxSessionJson.ParseParagraphFormatOp(op.GetRawText());
     }
 
     private static string[] ParseAnchorIdArray(JsonElement args)
