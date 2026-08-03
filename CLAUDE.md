@@ -142,7 +142,29 @@ dotnet build -c Release Docxodus.sln
 
 # Build the npm package end-to-end (runs build-wasm.sh + tsc + esbuild bundles)
 cd npm && npm run build
+
+# Publish BOTH local artifacts (NuGet package + self-contained stdio host)
+./scripts/publish-local.ps1
+
+# Just one of them
+./scripts/publish-local.ps1 -Target nuget
+./scripts/publish-local.ps1 -Target pyhost -Rid win-x64
 ```
+
+### Local consumption (`scripts/publish-local.ps1`)
+
+Internal-branch helper for using this library on the same machine. Two targets, `both` by default:
+
+| Target | Output | Consume it with |
+|--------|--------|-----------------|
+| `nuget` | `artifacts/local-feed/Mobisystems.Docxodus.<version>.nupkg`, feed registered in `nuget.config` | `dotnet add package Mobisystems.Docxodus --version <version>` |
+| `pyhost` | `artifacts/pyhost/<rid>/docxodus-pyhost.exe` (self-contained single file, ~115 MB) | subprocess it; one NDJSON object per line on stdin/stdout |
+
+**Why the version is stamped.** `Docxodus.csproj` pins `<Version>` to `1.0.0` on purpose (release versioning lives on git tags — see "Release Process"). NuGet caches by id+version, so re-packing `1.0.0` leaves consumers resolving the first copy they ever cached and silently ignoring the rebuild. The pack step therefore stamps `1.0.0-local.<UTC timestamp>` on the command line only — nothing in the repo is modified. Pass `-Version` to pin one.
+
+The pyhost publish needs an explicit `-r <rid>`: `pyhost.csproj` sets `PublishReadyToRun=true`, which fails with `NETSDK1094` without a RID. The script smoke-tests the published binary with a real `ping` request rather than only checking the file exists — a single-file self-contained build can publish cleanly and still fail to start.
+
+`artifacts/` is gitignored. `nuget.config` is committed so the feed is pre-registered for everyone; a missing feed directory does not break `dotnet restore` (verified), so a fresh clone that never runs the script is unaffected.
 
 `TreatWarningsAsErrors=true` is set for Release config only (`Directory.Build.props`). Debug builds tolerate the ~9,000 legacy nullable warnings; do not regress Release.
 

@@ -58,3 +58,6 @@ Docxodus.Tests/Ir/Diff/FuzzArtifacts/
 
 # macOS
 .DS_Store
+
+# Local publish output from scripts/publish-local.ps1 (nupkg feed + self-contained host binary)
+artifacts/
