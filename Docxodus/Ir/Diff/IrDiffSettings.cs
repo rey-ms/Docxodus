@@ -139,6 +139,37 @@ internal sealed record IrDiffSettings
     public IrFormatComparison FormatComparison { get; init; } = IrFormatComparison.ModeledOnly;
 
     /// <summary>
+    /// DIFF-TIME setting (Word Compare "Formatting", default-on like Word's own box). The umbrella over DIRECT
+    /// formatting comparison: when false, no formatting difference between the two documents' CONTENT is
+    /// compared or marked.
+    /// <list type="bullet">
+    /// <item><b>Run level.</b> <see cref="IrTokenDiffer"/> stops splitting a content-equal span into
+    /// <see cref="IrTokenOpKind.FormatChanged"/> sub-spans, so no <c>w:rPrChange</c> is emitted and no
+    /// Run-scope <c>FormatChanged</c> revision is reported. This is the half
+    /// <see cref="TrackBlockFormatChanges"/> could never reach.</item>
+    /// <item><b>Block level.</b> Cascades onto <see cref="TrackBlockFormatChanges"/> and its three slices, so
+    /// <c>w:pPrChange</c>/<c>w:tcPrChange</c>/<c>w:trPrChange</c>/<c>w:tblPrChange</c>/<c>w:tblGridChange</c>/
+    /// <c>w:tblPrExChange</c>/<c>w:sectPrChange</c> stop too — including in <c>Consolidate</c>, which otherwise
+    /// turns the slices ON independently.</item>
+    /// </list>
+    /// <para>The right side's formatting still WINS (it is applied untracked, exactly as
+    /// <see cref="TrackBlockFormatChanges"/> false already did for the block family), so <c>accept ≡ right</c>
+    /// holds and <c>reject</c> keeps the right formatting — an uncompared difference is not reversible. TEXT
+    /// comparison is completely unaffected: a content change is still reported at full fidelity.</para>
+    /// <para><see cref="FormatComparison"/> is orthogonal and becomes irrelevant when this is false — it
+    /// chooses WHICH properties count as a difference, this chooses whether any of them are compared.</para>
+    /// <para><b>Ceiling: style DEFINITIONS are not gated.</b> <c>IrMarkupRenderer.TrackStyleDefinitionChanges</c>
+    /// keeps updating a matched <c>w:style</c> whose definition differs to the right's effective formatting and
+    /// archiving the left's in a <c>w:rPrChange</c>/<c>w:pPrChange</c> INSIDE the styles part, regardless of this
+    /// setting. That is a separate style-provenance system (it also owns right-only style import, which must keep
+    /// working or body content referencing an imported style dangles), and its six archive sites are calibrated
+    /// against Word's compare output. So with this off a document whose two sides differ in a style DEFINITION
+    /// still shows property-revision markup in <c>styles.xml</c> — direct run/paragraph/table/section formatting
+    /// on the CONTENT is what goes quiet.</para>
+    /// </summary>
+    public bool CompareFormatting { get; init; } = true;
+
+    /// <summary>
     /// RENDER-TIME setting (M2.4 Task 2). How <see cref="IrRevisionRenderer"/> projects the edit script to
     /// consumer revisions. Default <see cref="Docxodus.Ir.Diff.RevisionGranularity.Fine"/> (the engine's
     /// native one-revision-per-token-span grain — byte-stable). The adapter that targets

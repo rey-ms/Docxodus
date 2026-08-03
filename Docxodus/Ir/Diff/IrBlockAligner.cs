@@ -259,6 +259,14 @@ internal static class IrBlockAligner
     /// </summary>
     private static bool FormatEqual(IrBlock left, IrBlock right, IrDiffSettings settings)
     {
+        // Word Compare's "Formatting" box off: formatting is not compared, so no pair is ever FormatOnly.
+        // This is the classification half of the gate. The token differ's FormatChanged suppression only
+        // covers a MODIFIED pair (text changed too); a format-ONLY difference never reaches the token diff —
+        // it is classified FormatOnly here and rendered by EmitFormatOnlyParagraph, which stamps per-run
+        // w:rPrChange. Reporting equal here is what makes such a pair Unchanged and the run half go quiet.
+        if (!settings.CompareFormatting)
+            return true;
+
         if (settings.FormatComparison == IrFormatComparison.ModeledOnly
             && left is IrParagraph lp && right is IrParagraph rp)
             return IrModeledFormat.BlockSignature(lp, settings) == IrModeledFormat.BlockSignature(rp, settings);

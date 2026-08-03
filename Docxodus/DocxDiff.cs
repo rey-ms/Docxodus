@@ -917,6 +917,31 @@ public sealed class DocxDiffSettings
     public bool TrackBlockFormatChanges { get; set; } = true;
 
     /// <summary>
+    /// Word Compare's "Formatting" comparison option (default true, matching Word's own box). The umbrella over
+    /// formatting comparison of document CONTENT. When false, no formatting difference is compared or marked:
+    /// <list type="bullet">
+    /// <item>RUN level — no <c>w:rPrChange</c>, no <c>Run</c>-scope <see cref="DocxDiffRevisionType.FormatChanged"/>
+    /// revision. A content-equal span is simply Equal.</item>
+    /// <item>BLOCK level — cascades onto <see cref="TrackBlockFormatChanges"/>, so
+    /// <c>w:pPrChange</c>/<c>w:tcPrChange</c>/<c>w:trPrChange</c>/<c>w:tblPrChange</c>/<c>w:tblGridChange</c>/
+    /// <c>w:tblPrExChange</c>/<c>w:sectPrChange</c> stop as well — including under <c>Consolidate</c>, which
+    /// otherwise enables the block slices on its own.</item>
+    /// </list>
+    /// <para>Use this for Word's checkbox. <see cref="TrackBlockFormatChanges"/> remains the narrower control
+    /// for callers who want run-level formatting tracked but not the block families.</para>
+    /// <para>The right side's formatting still wins, applied untracked, so <c>accept ≡ right</c> holds while
+    /// <c>reject</c> keeps the right formatting — an uncompared difference is not reversible. TEXT comparison is
+    /// untouched: a content change is still reported at full fidelity. <see cref="FormatComparison"/> becomes
+    /// irrelevant when this is false: it chooses which properties count as a difference, this chooses whether any
+    /// are compared.</para>
+    /// <para><b>Known ceiling:</b> style DEFINITION changes are not gated. If the two documents' <c>w:style</c>
+    /// definitions differ, the styles part still carries <c>w:rPrChange</c>/<c>w:pPrChange</c> history — that is a
+    /// separate style-provenance system which also owns right-only style import. This setting governs formatting
+    /// on the document's CONTENT.</para>
+    /// </summary>
+    public bool CompareFormatting { get; set; } = true;
+
+    /// <summary>
     /// Render a run of ≥2 ADJACENT word-matched modified paragraph pairs via a single cross-paragraph
     /// word+pilcrow token-stream diff — the within-run flat-stream shape decoded from Word's compare
     /// output: retained words from base paragraph k may land in output paragraph k±1 (crossing the
@@ -987,13 +1012,16 @@ public sealed class DocxDiffSettings
             CompareTables = CompareTables,
             PreserveInputRevisions = PreserveInputRevisions,
             NormalizeRevisionAuthors = NormalizeRevisionAuthors,
-            TrackBlockFormatChanges = TrackBlockFormatChanges,
+            CompareFormatting = CompareFormatting,
+            // CompareFormatting is the umbrella: "Formatting" unchecked must silence the BLOCK families too,
+            // not just the run level, so it cascades here rather than being checked at every block emit site.
+            TrackBlockFormatChanges = TrackBlockFormatChanges && CompareFormatting,
             // The three slices default equal to the block flag (two-way behaves identically) — so the public
             // opt-out cascades to all of them. Only the composite diverges them (all slices on, umbrella off)
             // — see IrCompositeMerger.
-            TrackParagraphFormatChanges = TrackBlockFormatChanges,
-            TrackTableFormatChanges = TrackBlockFormatChanges,
-            TrackSectionFormatChanges = TrackBlockFormatChanges,
+            TrackParagraphFormatChanges = TrackBlockFormatChanges && CompareFormatting,
+            TrackTableFormatChanges = TrackBlockFormatChanges && CompareFormatting,
+            TrackSectionFormatChanges = TrackBlockFormatChanges && CompareFormatting,
             CrossParagraphTokenDiff = CrossParagraphTokenDiff,
         };
     }

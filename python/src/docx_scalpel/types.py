@@ -884,6 +884,13 @@ class DocxDiffSettings:
     #: Word markup. Default True; False restores the untracked-right-apply behavior. Consolidate ignores
     #: block-format changes regardless.
     track_block_format_changes: bool = True
+    #: Word Compare's "Formatting" option (default True) - the umbrella over formatting comparison of
+    #: document CONTENT. False silences run-level w:rPrChange AND the block property-revision families
+    #: (it cascades onto track_block_format_changes); note the latter alone cannot silence run-level
+    #: formatting, which is why this exists. The right side's formatting still wins, applied untracked,
+    #: so accept is exact and reject keeps the right formatting. Text comparison is unaffected. Ceiling:
+    #: style DEFINITION changes still carry history in styles.xml.
+    compare_formatting: bool = True
     #: Render a run of >=2 adjacent word-matched modified paragraph pairs via a single cross-paragraph
     #: word+pilcrow token-stream diff (the within-run flat-stream shape decoded from Word's compare
     #: output: retained words may cross the pilcrow, paragraph marks are ins/del stream tokens, and the
@@ -939,6 +946,8 @@ class DocxDiffSettings:
             wire["compareHeadersFooters"] = False
         if not self.track_block_format_changes:
             wire["trackBlockFormatChanges"] = False
+        if not self.compare_formatting:
+            wire["compareFormatting"] = False
         if not self.cross_paragraph_token_diff:
             wire["crossParagraphTokenDiff"] = False
         return wire

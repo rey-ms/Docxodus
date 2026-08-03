@@ -153,6 +153,8 @@ internal static class DocxDiffOps
             settings.CompareTables = compareTables;
         if (TryGetBool(root, "trackBlockFormatChanges", out var trackBlockFmt))
             settings.TrackBlockFormatChanges = trackBlockFmt;
+        if (TryGetBool(root, "compareFormatting", out var compareFormatting))
+            settings.CompareFormatting = compareFormatting;
         if (TryGetBool(root, "preAcceptInputRevisions", out var preAcceptInputRevisions))
             settings.PreAcceptInputRevisions = preAcceptInputRevisions;
         if (TryGetBool(root, "preserveInputRevisions", out var preserveInputRevisions))

@@ -58,7 +58,9 @@ internal static class IrTokenDiffer
         var ops = new List<IrTokenOp>(spans.Count);
         foreach (var span in spans)
         {
-            if (span.Kind == IrTokenOpKind.Equal)
+            // Word Compare's "Formatting" box off: a content-equal span stays Equal, so no FormatChanged op
+            // exists for any consumer to render as w:rPrChange or report as a Run-scope revision.
+            if (span.Kind == IrTokenOpKind.Equal && settings.CompareFormatting)
                 SplitEqualByFormat(left, right, span, ops, settings.FormatComparison);
             else
                 ops.Add(span);

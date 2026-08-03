@@ -576,6 +576,16 @@ export interface DocxDiffSettings {
    * (Consolidate ignores block-format changes regardless.)
    */
   trackBlockFormatChanges?: boolean;
+  /**
+   * Word Compare's "Formatting" option (default true) — the umbrella over formatting comparison of
+   * document CONTENT. When false nothing formatting-related is compared or marked: no run `w:rPrChange`
+   * and none of the block property-revision families (it cascades onto `trackBlockFormatChanges`). Note
+   * `trackBlockFormatChanges` alone CANNOT silence run-level formatting — that is why this exists. The
+   * right side's formatting still wins, applied untracked, so `accept ≡ right` holds and `reject` keeps
+   * the right formatting. Text comparison is unaffected. Ceiling: style DEFINITION changes still carry
+   * history in `styles.xml` (a separate style-provenance system).
+   */
+  compareFormatting?: boolean;
 
   /**
    * Render a run of >=2 adjacent word-matched modified paragraph pairs via a single cross-paragraph
