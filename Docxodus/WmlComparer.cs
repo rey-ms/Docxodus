@@ -438,8 +438,8 @@ namespace Docxodus
 
 
         /// <summary>
-        /// Unwraps an <c>mc:AlternateContent</c> to its <c>mc:Choice</c> payload when — and only when —
-        /// the <c>mc:Fallback</c> is a content-less placeholder while the Choice carries real content.
+        /// Give a content-less <c>mc:Fallback</c> the content its <c>mc:Choice</c> carries, so flattening
+        /// compatibility markup preserves the shape instead of erasing it.
         /// </summary>
         /// <remarks>
         /// <para><b>The bug this fixes.</b> <see cref="PreProcessMarkup"/> flattens compatibility markup by
@@ -447,24 +447,23 @@ namespace Docxodus
         /// <c>Office2007</c>. The SDK therefore rejects every <c>mc:Choice</c> that requires a post-2007
         /// namespace and inlines the <c>mc:Fallback</c> instead. That is normally harmless: Word writes the
         /// same shape twice, modern DrawingML in the Choice and legacy VML in the Fallback, and comparing the
-        /// VML works fine. But some producers emit the Fallback as an EMPTY placeholder — a bare
-        /// <c>v:shape</c> with no <c>w:txbxContent</c> — and keep the real content only in the Choice.
-        /// Flattening such a document discarded the shape's entire content before the comparison began: a
-        /// document whose only content was an anchored textbox reduced to an empty paragraph, and the shape
-        /// was absent from the compared output altogether.</para>
-        /// <para><b>Why so narrow.</b> Keeping the Choice for EVERY shape would stop the flattening that the
-        /// textbox corpus depends on (WC048/WC050/WC051/WC066): those documents have complete VML fallbacks,
-        /// and comparing the flattened VML is what produces their per-word revisions inside the box. Widening
-        /// this rule regressed all of them. So the rule triggers only where flattening is destructive —
-        /// Fallback has no text and no textbox content, Choice has some — and leaves every other document on
-        /// the established path, byte for byte.</para>
-        /// <para>The surviving Choice payload is ordinary <c>w:drawing</c>, which the comparison already
-        /// treats as one indivisible atom (<c>AllowableRunChildren</c>) with dedicated reassembly that clones
-        /// it whole and imports its related parts (<c>CoalesceRecurse</c>'s <c>W.drawing</c> case). So the
-        /// shape and any graphics it contains are preserved through the redline and both round-trip
-        /// directions; its inner text is carried, not compared.</para>
+        /// VML works fine. But some producers emit a Fallback that carries NO content — a <c>v:shape</c> with
+        /// full geometry, fill, stroke and wrap but no <c>v:textbox</c> — and keep the real content only in
+        /// the Choice. Flattening such a document discarded the shape's content before the comparison began:
+        /// a document whose only content was an anchored textbox reduced to an empty paragraph.</para>
+        /// <para><b>Why repair the Fallback rather than keep the Choice.</b> Keeping the Choice leaves a bare
+        /// <c>w:drawing</c> where a Word-authored document has a <c>w:pict</c>, and the two are different
+        /// elements to the atom comparison — so the SAME document written by two producers compared as a
+        /// deleted shape plus an inserted one. Copying the Choice's <c>w:txbxContent</c> into a
+        /// <c>v:textbox</c> on the Fallback's shape instead means flattening yields exactly the shape Word
+        /// itself writes: one <c>w:pict</c> whose text is comparable like any other textbox's. Both producers'
+        /// output then converges on the same representation, so an unchanged box compares equal and a real
+        /// edit inside one is reported per word rather than silently dropped.</para>
+        /// <para>Untouched otherwise: a Fallback that already carries content keeps flattening exactly as
+        /// before, which is what the textbox corpus depends on (WC048/WC050/WC051/WC066). Unwrapping to the
+        /// Choice remains the last resort for a Fallback with no <c>v:shape</c> to host the content.</para>
         /// </remarks>
-        private static WmlDocument PreserveChoiceOverEmptyFallback(WmlDocument source)
+        private static WmlDocument RepairContentlessFallback(WmlDocument source)
         {
             using (MemoryStream ms = new MemoryStream())
             {
@@ -498,8 +497,15 @@ namespace Docxodus
                                 continue;
                             if (HasShapeContent(fallback) || !HasShapeContent(choice))
                                 continue;
-                            alternateContent.ReplaceWith(choice.Elements().Select(e => new XElement(e)));
-                            changedPart = true;
+
+                            if (GiveFallbackShapeTheChoiceTextbox(fallback, choice))
+                                changedPart = true;
+                            else
+                            {
+                                // No VML shape to host the content — keep the Choice so it is not lost.
+                                alternateContent.ReplaceWith(choice.Elements().Select(e => new XElement(e)));
+                                changedPart = true;
+                            }
                         }
                         if (changedPart)
                         {
@@ -512,8 +518,28 @@ namespace Docxodus
             }
         }
 
+        /// <summary>
+        /// Copy the Choice's textbox body onto the Fallback's <c>v:shape</c> as a <c>v:textbox</c>, matching
+        /// where Word puts one (before <c>w10:wrap</c>). Returns false when there is no shape to host it.
+        /// </summary>
+        private static bool GiveFallbackShapeTheChoiceTextbox(XElement fallback, XElement choice)
+        {
+            var shape = fallback.Descendants(VML.shape).FirstOrDefault();
+            var textboxContent = choice.Descendants(W.txbxContent).FirstOrDefault();
+            if (shape == null || textboxContent == null)
+                return false;
+
+            var textbox = new XElement(VML.textbox, new XElement(textboxContent));
+            var wrap = shape.Element(W10.wrap);
+            if (wrap != null)
+                wrap.AddBeforeSelf(textbox);
+            else
+                shape.Add(textbox);
+            return true;
+        }
+
         /// <summary>Does this compatibility branch carry any renderable content — textbox text or a picture?
-        /// A placeholder fallback has the shape's geometry but none of these.</summary>
+        /// A content-less fallback has the shape's geometry and styling but none of these.</summary>
         private static bool HasShapeContent(XElement branch)
         {
             return branch.Descendants(W.txbxContent).Any()
@@ -524,9 +550,9 @@ namespace Docxodus
 
         private static WmlDocument PreProcessMarkup(WmlDocument source, int startingIdForFootnotesEndnotes, ComparisonLog log = null)
         {
-            // Rescue shapes whose mc:Fallback is a content-less placeholder BEFORE the SDK flattens
-            // compatibility markup to that fallback (see PreserveChoiceOverEmptyFallback).
-            source = PreserveChoiceOverEmptyFallback(source);
+            // Give a content-less mc:Fallback the Choice's content BEFORE the SDK flattens compatibility
+            // markup to that fallback (see RepairContentlessFallback).
+            source = RepairContentlessFallback(source);
 
             // open and close to get rid of MC content
             using (MemoryStream ms = new MemoryStream())
@@ -5103,21 +5129,6 @@ namespace Docxodus
             foreach (var blockLevelContent in blockLevelContentToAnnotate)
             {
                 var cloneBlockLevelContentForHashing = (XElement)CloneBlockLevelContentForHashing(part, blockLevelContent, true, settings);
-
-                // A DrawingML shape's identity excludes its textbox text. The shape is one indivisible atom
-                // (see AllowableRunChildren), so keeping the text in the hash made two revisions of the same
-                // box unequal atoms — rendering as a deleted shape plus an inserted shape, a del/ins pair in
-                // the body flow where Word reports no change at all. Not applied to legacy VML w:pict, whose
-                // inner text IS compared per word (WC048/WC050/WC051/WC066).
-                if (blockLevelContent.Name == W.drawing)
-                {
-                    foreach (var textboxContent in cloneBlockLevelContentForHashing
-                        .Descendants(W.txbxContent).ToList())
-                    {
-                        textboxContent.RemoveNodes();
-                    }
-                }
-
                 var shaString = cloneBlockLevelContentForHashing.ToString(SaveOptions.DisableFormatting)
                     .Replace(" xmlns=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"", "");
                 var sha1Hash = PtUtils.SHA1HashStringForUTF8String(shaString);

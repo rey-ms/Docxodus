@@ -1010,12 +1010,13 @@ saved package.
 
 ---
 
-## Shapes: an `mc:Fallback` can be an empty placeholder, and Word doesn't compare inside a shape
+## Shapes: an `mc:Fallback` can carry no content, and the rescue must not change the shape's representation
 
 **Status:** Fixed (August 2026)<br>
 **Test:** `Docxodus.Tests/WmlComparerTextboxFallbackTests.cs`; fixtures `TestFiles/WCFallback/Textbox-Empty-Fallback{,-Mod}.docx`
 
-Two distinct findings from one report ("comparing files with a text box loses the text box").
+Two findings from one report ("comparing files with a text box loses the text box") plus a production
+follow-up that overturned the first fix's approach.
 
 ### 1. The fallback is not guaranteed to carry the content
 
@@ -1048,41 +1049,58 @@ leave the fallback as a bare placeholder shape with no `w:txbxContent` at all:
 | LibreOffice | Renders the Choice. Text box with its text. |
 | Docxodus `WmlComparer` (before) | **Shape gone.** `PreProcessMarkup` opens the package with `MarkupCompatibilityProcessMode.ProcessAllParts` targeting `FileFormatVersions.Office2007`, so the SDK rejects `Requires="wps"` and inlines the fallback — discarding the only copy of the content. A document whose sole body content was this text box compared to an empty paragraph, with no graphics anywhere in the output. |
 
-The flattening itself is load-bearing and must stay: when a fallback *is* complete, comparison
+The flattening itself is load-bearing and must stay: when a fallback *does* carry content, comparison
 recurses into the resulting `w:pict` and reports per-word revisions inside the box
-(WC048/WC050/WC051/WC066 assert exactly that). `PreserveChoiceOverEmptyFallback` therefore unwraps
-only the shapes whose fallback has no content of its own — no `w:txbxContent`, no non-empty `w:t`, no
-`a:blip`, no `v:imagedata` — while the Choice does.
+(WC048/WC050/WC051/WC066 assert exactly that). So the repair triggers only where flattening is
+destructive — the fallback has no content of its own (no `w:txbxContent`, no non-empty `w:t`, no
+`a:blip`, no `v:imagedata`) while the Choice has some.
 
-### 2. Word's compare does not compare inside a shape
+### 2. Repair the fallback, do not keep the Choice
 
-With the shape preserved, the pair produced a `w:del`/`w:ins` in the body: our engine treats a shape
-as one indivisible comparison atom (`AllowableRunChildren`), so any interior difference makes the two
-sides unequal atoms and renders as a deleted shape followed by an inserted shape. Word's own Compare
-reports **nothing** for these two documents — it does not diff a floating shape's contents, and it
-certainly does not surface a change to them as a body-flow revision.
+The obvious rescue is to unwrap the `mc:AlternateContent` to its Choice. That preserves the shape but
+introduces a worse bug, because the Choice is DrawingML: the rescued document carries a `w:drawing`
+where a Word-authored document carries a `w:pict`. Those are different elements to the atom comparison,
+so **the same shape written by two producers compares as a deleted shape plus an inserted one.** Found
+in production (WINCMN-4188) comparing a Word-authored file against the same document rewritten by
+another editor — the normal flow for an app that rewrites the open document before comparing it to a
+file on disk, so the pair is always cross-producer.
 
-`AddSha1HashToBlockLevelContent` now hashes a `w:drawing` with its `w:txbxContent` emptied, so the two
-sides are equal atoms and the shape is emitted once, unmarked. Everything else about the shape stays
-in the hash, so a different or removed shape is still tracked. `w:pict` is deliberately excluded from
-this rule — its text stays in the hash, because the flattened-fallback path above depends on it.
+`RepairContentlessFallback` instead copies the Choice's `w:txbxContent` into a `v:textbox` on the
+fallback's own `v:shape`, placed before `w10:wrap` — where Word puts one (verified against a
+Word-authored fixture: `v:shadow`, `v:textbox`, `w10:wrap`). Flattening then produces exactly the shape
+Word itself writes, so both producers' output converges on one representation:
 
-The consequence is worth stating plainly: the difference inside the box is not tracked, so the redline
-carries the revised text and neither accept nor reject alters it. Any uncompared difference is
-one-sided in exactly this way.
+| left | right | before | after |
+|---|---|---|---|
+| Word-authored `w:pict` | contentless fallback | unchanged box → `revisions=2` (`ins=1 del=2`) | `revisions=0` |
+| contentless fallback | same, box text edited | edit → `revisions=0`, **silently missed** | `revisions=2`, both inside the box |
 
-### The two engines resolve finding 2 differently — both avoid the body-flow revision
+The silent miss is worth dwelling on: the text was present in the output all along, it was excluded
+from the shape's *hash*. An earlier attempt at finding 1 had `AddSha1HashToBlockLevelContent` drop
+`w:txbxContent` from a `w:drawing`'s hash so an interior change would not surface as a whole-shape
+del/ins — which also made a genuine edit inside such a box compare equal. Repairing the fallback
+removes the need for that exclusion (these shapes are `w:pict` by the time they are hashed), so it was
+reverted; a hash that ignores content silently drops changes, which in a redline tool is worse than
+reporting one imprecisely.
+
+### Word does not compare inside a shape; we do, and that is fine
+
+Word's own Compare reports **nothing** for a pair differing only inside a textbox — it does not diff a
+floating shape's contents. Both our engines do compare it, and report it *inside* the box rather than
+as a body-flow revision:
 
 | | shape | box change | round trip |
 |---|---|---|---|
 | Word | kept | not reported | n/a |
-| `WmlComparer` | kept, Choice only (fallback dropped) | **not tracked** — redline carries the revised text | one-sided: accept ≡ reject inside the box |
-| `DocxDiff` | kept, both `mc:AlternateContent` branches | tracked as `w:ins`/`w:del` **inside** the `w:txbxContent` | full: accept ≡ right, reject ≡ left |
+| `WmlComparer` | kept, flattened to `w:pict` | `w:ins`/`w:del` inside the `w:txbxContent` | full |
+| `DocxDiff` | kept, both `mc:AlternateContent` branches | `w:ins`/`w:del` inside the `w:txbxContent` | full |
 
-`WmlComparer` compares a shape as one indivisible atom, so its only options were a whole-shape del/ins or
-no comparison; it takes the latter, matching Word at the cost of reversibility. `DocxDiff` models a
-textbox's inner blocks, so it can do strictly better — the body flow shows no change (as Word) while the
-edit stays reversible. Neither engine emits the del/ins pair in the main text that both once did.
+Neither engine emits the del/ins pair in the main text that both once did. Reporting a real edit is
+strictly more useful than Word's silence, and unlike Word's behavior it reverses.
+
+One long-standing wrinkle, unrelated to these fixes: deleting a whole VML textbox marks its *content*,
+not the shape element, so accepting leaves an empty shape shell. A Word-authored `w:pict` textbox
+(WC044) behaves identically — verified side by side.
 
 ### Relevant code
 

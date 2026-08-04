@@ -18,24 +18,28 @@ All notable changes to this project will be documented in this file.
   correspond (a paragraph that gained or lost a box) or a box would render empty, so `accept ≡ right` /
   `reject ≡ left` holds either way — simply dropping the fallback without rendering interiors made
   reject return the right text for 8 WC textbox fixtures.
-- **`WmlComparer` lost a floating shape whose `mc:Fallback` was an empty placeholder, then reported a
-  phantom body revision for it.** `PreProcessMarkup` flattens compatibility markup by opening the
-  package targeting `Office2007`, so the SDK rejects every `mc:Choice` requiring a post-2007
-  namespace (`wps`) and inlines the `mc:Fallback`. Some producers write that fallback as a bare
-  `v:shape` with no `w:txbxContent`, keeping the real content only in the Choice — flattening those
-  discarded the shape entirely, so a document whose only body content was an anchored textbox
-  compared to an empty paragraph with no graphics anywhere in the output. Such a shape is now
-  rescued before flattening; a fallback carrying real content still flattens, because the
-  established textbox comparison recurses into the resulting `w:pict` to report per-word revisions
-  inside the box (WC048/WC050/WC051/WC066). Rescuing the shape then exposed a second defect: a
-  shape is one indivisible comparison atom, so with its box text in its hash two revisions of the
-  same box were unequal atoms and rendered as a deleted shape plus an inserted shape — a
-  `w:del`/`w:ins` pair in the main text where Word reports no change at all. A DrawingML shape's
-  hash now excludes its textbox text, so the shape is emitted once and unmarked; its geometry,
-  anchoring and picture data stay in the hash, so a genuinely different or removed shape is still
-  tracked. Legacy VML `w:pict` keeps its text in the hash. The difference inside the box is
-  consequently not tracked: the redline carries the revised text and neither accept nor reject
-  alters it.
+- **`WmlComparer` lost a floating shape whose `mc:Fallback` carried no content, and compared the same
+  shape as replaced when two producers wrote it differently.** `PreProcessMarkup` flattens
+  compatibility markup by opening the package targeting `Office2007`, so the SDK rejects every
+  `mc:Choice` requiring a post-2007 namespace (`wps`) and inlines the `mc:Fallback`. Some producers
+  emit a fallback with full geometry, fill, stroke and wrap but no `v:textbox` — no content at all —
+  keeping the real content only in the Choice. Flattening those discarded the shape's content before
+  the comparison began, so a document whose only body content was an anchored textbox compared to an
+  empty paragraph with no graphics anywhere in the output. `RepairContentlessFallback` now copies the
+  Choice's `w:txbxContent` into a `v:textbox` on the fallback's shape (before `w10:wrap`, where Word
+  puts one) so flattening yields exactly the shape Word itself writes. A fallback that already carries
+  content still flattens untouched, which is what the textbox corpus depends on
+  (WC048/WC050/WC051/WC066).
+  Because both producers' output now converges on that one representation, the same shape written two
+  ways compares equal and an edit inside the box is reported per word, inside the box, and reverses
+  correctly. Found in production (WINCMN-4188) comparing a Word-authored document against the same
+  document rewritten by another editor — the normal flow for an app that rewrites the open document
+  before comparing it to a file on disk: an unchanged textbox came out as a deleted shape plus an
+  inserted one (`revisions=2`), and with both sides from that writer a real edit inside the box was
+  reported as no change at all (`revisions=0`). Both now behave (`0` and `2` respectively).
+  Note: deleting a whole VML textbox marks its content, leaving the empty shape shell after accepting —
+  long-standing behavior for every VML textbox (a Word-authored `w:pict` textbox does the same), not
+  introduced here.
 
 ## [9.0.0] - 2026-08-03
 
