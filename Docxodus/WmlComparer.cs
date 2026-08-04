@@ -436,8 +436,98 @@ namespace Docxodus
             }
         }
 
+
+        /// <summary>
+        /// Unwraps an <c>mc:AlternateContent</c> to its <c>mc:Choice</c> payload when — and only when —
+        /// the <c>mc:Fallback</c> is a content-less placeholder while the Choice carries real content.
+        /// </summary>
+        /// <remarks>
+        /// <para><b>The bug this fixes.</b> <see cref="PreProcessMarkup"/> flattens compatibility markup by
+        /// opening the package with <c>MarkupCompatibilityProcessMode.ProcessAllParts</c> targeting
+        /// <c>Office2007</c>. The SDK therefore rejects every <c>mc:Choice</c> that requires a post-2007
+        /// namespace and inlines the <c>mc:Fallback</c> instead. That is normally harmless: Word writes the
+        /// same shape twice, modern DrawingML in the Choice and legacy VML in the Fallback, and comparing the
+        /// VML works fine. But some producers emit the Fallback as an EMPTY placeholder — a bare
+        /// <c>v:shape</c> with no <c>w:txbxContent</c> — and keep the real content only in the Choice.
+        /// Flattening such a document discarded the shape's entire content before the comparison began: a
+        /// document whose only content was an anchored textbox reduced to an empty paragraph, and the shape
+        /// was absent from the compared output altogether.</para>
+        /// <para><b>Why so narrow.</b> Keeping the Choice for EVERY shape would stop the flattening that the
+        /// textbox corpus depends on (WC048/WC050/WC051/WC066): those documents have complete VML fallbacks,
+        /// and comparing the flattened VML is what produces their per-word revisions inside the box. Widening
+        /// this rule regressed all of them. So the rule triggers only where flattening is destructive —
+        /// Fallback has no text and no textbox content, Choice has some — and leaves every other document on
+        /// the established path, byte for byte.</para>
+        /// <para>The surviving Choice payload is ordinary <c>w:drawing</c>, which the comparison already
+        /// treats as one indivisible atom (<c>AllowableRunChildren</c>) with dedicated reassembly that clones
+        /// it whole and imports its related parts (<c>CoalesceRecurse</c>'s <c>W.drawing</c> case). So the
+        /// shape and any graphics it contains are preserved through the redline and both round-trip
+        /// directions; its inner text is carried, not compared.</para>
+        /// </remarks>
+        private static WmlDocument PreserveChoiceOverEmptyFallback(WmlDocument source)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                ms.Write(source.DocumentByteArray, 0, source.DocumentByteArray.Length);
+                var anyChanged = false;
+                using (WordprocessingDocument wDoc = WordprocessingDocument.Open(ms, true))
+                {
+                    var main = wDoc.MainDocumentPart;
+                    if (main == null)
+                        return source;
+
+                    var parts = new List<OpenXmlPart> { main };
+                    parts.AddRange(main.HeaderParts);
+                    parts.AddRange(main.FooterParts);
+                    if (main.FootnotesPart != null)
+                        parts.Add(main.FootnotesPart);
+                    if (main.EndnotesPart != null)
+                        parts.Add(main.EndnotesPart);
+
+                    foreach (var part in parts.Distinct())
+                    {
+                        var xDoc = part.GetXDocument();
+                        if (xDoc.Root == null)
+                            continue;
+                        var changedPart = false;
+                        foreach (var alternateContent in xDoc.Root.Descendants(MC.AlternateContent).ToList())
+                        {
+                            var fallback = alternateContent.Element(MC.Fallback);
+                            var choice = alternateContent.Elements(MC.Choice).FirstOrDefault();
+                            if (fallback == null || choice == null)
+                                continue;
+                            if (HasShapeContent(fallback) || !HasShapeContent(choice))
+                                continue;
+                            alternateContent.ReplaceWith(choice.Elements().Select(e => new XElement(e)));
+                            changedPart = true;
+                        }
+                        if (changedPart)
+                        {
+                            part.PutXDocument();
+                            anyChanged = true;
+                        }
+                    }
+                }
+                return anyChanged ? new WmlDocument(source.FileName, ms.ToArray()) : source;
+            }
+        }
+
+        /// <summary>Does this compatibility branch carry any renderable content — textbox text or a picture?
+        /// A placeholder fallback has the shape's geometry but none of these.</summary>
+        private static bool HasShapeContent(XElement branch)
+        {
+            return branch.Descendants(W.txbxContent).Any()
+                || branch.Descendants(W.t).Any(t => t.Value.Length > 0)
+                || branch.Descendants(A.blip).Any()
+                || branch.Descendants(VML.imagedata).Any();
+        }
+
         private static WmlDocument PreProcessMarkup(WmlDocument source, int startingIdForFootnotesEndnotes, ComparisonLog log = null)
         {
+            // Rescue shapes whose mc:Fallback is a content-less placeholder BEFORE the SDK flattens
+            // compatibility markup to that fallback (see PreserveChoiceOverEmptyFallback).
+            source = PreserveChoiceOverEmptyFallback(source);
+
             // open and close to get rid of MC content
             using (MemoryStream ms = new MemoryStream())
             {
