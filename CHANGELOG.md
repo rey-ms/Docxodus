@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **`WmlComparer` lost a floating shape whose `mc:Fallback` was an empty placeholder, then reported a
+  phantom body revision for it.** `PreProcessMarkup` flattens compatibility markup by opening the
+  package targeting `Office2007`, so the SDK rejects every `mc:Choice` requiring a post-2007
+  namespace (`wps`) and inlines the `mc:Fallback`. Some producers write that fallback as a bare
+  `v:shape` with no `w:txbxContent`, keeping the real content only in the Choice — flattening those
+  discarded the shape entirely, so a document whose only body content was an anchored textbox
+  compared to an empty paragraph with no graphics anywhere in the output. Such a shape is now
+  rescued before flattening; a fallback carrying real content still flattens, because the
+  established textbox comparison recurses into the resulting `w:pict` to report per-word revisions
+  inside the box (WC048/WC050/WC051/WC066). Rescuing the shape then exposed a second defect: a
+  shape is one indivisible comparison atom, so with its box text in its hash two revisions of the
+  same box were unequal atoms and rendered as a deleted shape plus an inserted shape — a
+  `w:del`/`w:ins` pair in the main text where Word reports no change at all. A DrawingML shape's
+  hash now excludes its textbox text, so the shape is emitted once and unmarked; its geometry,
+  anchoring and picture data stay in the hash, so a genuinely different or removed shape is still
+  tracked. Legacy VML `w:pict` keeps its text in the hash. The difference inside the box is
+  consequently not tracked: the redline carries the revised text and neither accept nor reject
+  alters it.
+
 ## [9.0.0] - 2026-08-03
 
 ### Changed

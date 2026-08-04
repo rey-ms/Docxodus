@@ -5103,6 +5103,21 @@ namespace Docxodus
             foreach (var blockLevelContent in blockLevelContentToAnnotate)
             {
                 var cloneBlockLevelContentForHashing = (XElement)CloneBlockLevelContentForHashing(part, blockLevelContent, true, settings);
+
+                // A DrawingML shape's identity excludes its textbox text. The shape is one indivisible atom
+                // (see AllowableRunChildren), so keeping the text in the hash made two revisions of the same
+                // box unequal atoms — rendering as a deleted shape plus an inserted shape, a del/ins pair in
+                // the body flow where Word reports no change at all. Not applied to legacy VML w:pict, whose
+                // inner text IS compared per word (WC048/WC050/WC051/WC066).
+                if (blockLevelContent.Name == W.drawing)
+                {
+                    foreach (var textboxContent in cloneBlockLevelContentForHashing
+                        .Descendants(W.txbxContent).ToList())
+                    {
+                        textboxContent.RemoveNodes();
+                    }
+                }
+
                 var shaString = cloneBlockLevelContentForHashing.ToString(SaveOptions.DisableFormatting)
                     .Replace(" xmlns=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"", "");
                 var sha1Hash = PtUtils.SHA1HashStringForUTF8String(shaString);

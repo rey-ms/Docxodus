@@ -1010,6 +1010,75 @@ saved package.
 
 ---
 
+## Shapes: an `mc:Fallback` can be an empty placeholder, and Word doesn't compare inside a shape
+
+**Status:** Fixed (August 2026)<br>
+**Test:** `Docxodus.Tests/WmlComparerTextboxFallbackTests.cs`; fixtures `TestFiles/WCFallback/Textbox-Empty-Fallback{,-Mod}.docx`
+
+Two distinct findings from one report ("comparing files with a text box loses the text box").
+
+### 1. The fallback is not guaranteed to carry the content
+
+`mc:AlternateContent` is documented as a choose-the-best-you-understand construct, which invites the
+assumption that the `mc:Fallback` is a complete, if uglier, rendering of the same thing. Word does not
+guarantee it. For a floating text box, Word writes the real content only in the modern Choice and can
+leave the fallback as a bare placeholder shape with no `w:txbxContent` at all:
+
+```xml
+<mc:AlternateContent>
+  <mc:Choice Requires="wps">
+    <w:drawing>…<wps:txbx><w:txbxContent><w:p><w:r><w:t>This is textbox 1</w:t></w:r></w:p></w:txbxContent></wps:txbx>…</w:drawing>
+  </mc:Choice>
+  <mc:Fallback>
+    <w:pict>
+      <!-- geometry and styling only: no v:textbox, no w:txbxContent, no content of any kind -->
+      <v:shape id="C09561E3-…" coordsize="21600,21600" style="position:absolute;width:180.5pt;…"
+               fillcolor="#ffffff" strokecolor="#000000" path="m0,0 l0,21600 r21600,0 l21600,0 x e">
+        <v:stroke color="#000000" joinstyle="round" weight="0pt"/>
+        <w10:wrap/><v:fill type="solid" color="#ffffff"/><o:lock/>
+      </v:shape>
+    </w:pict>
+  </mc:Fallback>
+</mc:AlternateContent>
+```
+
+| Renderer | Result |
+|---|---|
+| Word | Renders the Choice. Text box with its text. |
+| LibreOffice | Renders the Choice. Text box with its text. |
+| Docxodus `WmlComparer` (before) | **Shape gone.** `PreProcessMarkup` opens the package with `MarkupCompatibilityProcessMode.ProcessAllParts` targeting `FileFormatVersions.Office2007`, so the SDK rejects `Requires="wps"` and inlines the fallback — discarding the only copy of the content. A document whose sole body content was this text box compared to an empty paragraph, with no graphics anywhere in the output. |
+
+The flattening itself is load-bearing and must stay: when a fallback *is* complete, comparison
+recurses into the resulting `w:pict` and reports per-word revisions inside the box
+(WC048/WC050/WC051/WC066 assert exactly that). `PreserveChoiceOverEmptyFallback` therefore unwraps
+only the shapes whose fallback has no content of its own — no `w:txbxContent`, no non-empty `w:t`, no
+`a:blip`, no `v:imagedata` — while the Choice does.
+
+### 2. Word's compare does not compare inside a shape
+
+With the shape preserved, the pair produced a `w:del`/`w:ins` in the body: our engine treats a shape
+as one indivisible comparison atom (`AllowableRunChildren`), so any interior difference makes the two
+sides unequal atoms and renders as a deleted shape followed by an inserted shape. Word's own Compare
+reports **nothing** for these two documents — it does not diff a floating shape's contents, and it
+certainly does not surface a change to them as a body-flow revision.
+
+`AddSha1HashToBlockLevelContent` now hashes a `w:drawing` with its `w:txbxContent` emptied, so the two
+sides are equal atoms and the shape is emitted once, unmarked. Everything else about the shape stays
+in the hash, so a different or removed shape is still tracked. `w:pict` is deliberately excluded from
+this rule — its text stays in the hash, because the flattened-fallback path above depends on it.
+
+The consequence is worth stating plainly: the difference inside the box is not tracked, so the redline
+carries the revised text and neither accept nor reject alters it. Any uncompared difference is
+one-sided in exactly this way.
+
+### Relevant code
+
+`Docxodus/WmlComparer.cs` — `PreProcessMarkup`, `PreserveChoiceOverEmptyFallback`, `HasShapeContent`,
+`AddSha1HashToBlockLevelContent`. Note that `DocxDiff` never had finding 1: its
+`MarkupCompatibilityNormalizer` keeps a canonical 2010 `wps` Choice wrapped instead of flattening it.
+
+---
+
 ## Package Output
 
 ### Misleading Deflate Hints Cause Compression Loss
