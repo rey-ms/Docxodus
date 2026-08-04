@@ -1611,14 +1611,24 @@ internal static class IrMarkupRenderer
         bool leftIsPara = ResolveBlock(op.LeftAnchor, state.Left) is IrParagraph;
         bool rightIsPara = ResolveBlock(op.RightAnchor, state.RightSource) is IrParagraph;
 
-        if (!op.RequiresWholeParagraphReplace && op.TokenDiff is { } tokenDiff && leftIsPara && rightIsPara &&
-            op.TextboxDiffs is null)             // textbox-interior diffs are not finely rendered in Task 3
+        if (!op.RequiresWholeParagraphReplace && op.TokenDiff is { } tokenDiff && leftIsPara && rightIsPara)
         {
             // Commented paragraphs render finely too: comment range markers + the commentReference run ride
             // through the token diff as AlwaysKeep zero-width markers (IsAlwaysKeepMarker / WalkRun), then
             // NormalizeComments reconciles them to unique/paired/resolved markup. (Was: bailed to whole-block.)
+            var fineStart = sink.Count;
             RenderModifiedParagraph(op, tokenDiff, state, sink);
-            return;
+
+            // A textbox change is masked out of the paragraph's own token diff, so the shape rides through the
+            // Equal span as the RIGHT side's markup and the change has to be written INSIDE the box. Without
+            // this the fine path would silently drop it (reject would keep the right text).
+            if (op.TextboxDiffs is not { } textboxDiffs ||
+                RenderTextboxInteriors(textboxDiffs, state, sink, fineStart))
+                return;
+
+            // The interiors did not line up with the emitted boxes; discard the fine attempt and take the
+            // conservative whole-block path below, which still round-trips.
+            sink.RemoveRange(fineStart, sink.Count - fineStart);
         }
 
         // A Modified TABLE pair with a nested table diff renders row/cell-precise markup (Task 4).
@@ -1637,6 +1647,41 @@ internal static class IrMarkupRenderer
             EmitWholeBlock(op.LeftAnchor, state.Left, state, sink, RevKind.Del, fromRight: false);
         if (op.RightAnchor != null)
             EmitWholeBlock(op.RightAnchor, state.RightSource, state, sink, RevKind.Ins, fromRight: true);
+    }
+
+    /// <summary>
+    /// Write each textbox diff's block ops into the correspondingly-positioned <c>w:txbxContent</c> of the
+    /// just-rendered paragraph, so a textbox-interior change is tracked where it happened instead of as a
+    /// whole-shape del/ins in the body flow (which is not what Word's own compare produces).
+    /// <para>The emitted shape is the RIGHT side's, and <c>BuildTextboxDiffs</c> pairs boxes positionally, so
+    /// the i-th emitted box is the i-th diff. Returns false — leaving the caller on the conservative
+    /// whole-block replace, which still round-trips — when that correspondence does not hold (a slot/diff count
+    /// mismatch, e.g. a paragraph that gained or lost a box, whose surplus diff has no slot to write into) or
+    /// when a box's ops render nothing (<c>w:txbxContent</c> must hold at least one block).</para>
+    /// </summary>
+    private static bool RenderTextboxInteriors(
+        IrNodeList<IrTextboxDiff> textboxDiffs, RenderState state, List<XElement> sink, int from)
+    {
+        var boxes = new List<XElement>();
+        for (int i = from; i < sink.Count; i++)
+            boxes.AddRange(sink[i].DescendantsAndSelf(W.txbxContent));
+        if (boxes.Count != textboxDiffs.Count)
+            return false;
+
+        var rendered = new List<List<XElement>>(boxes.Count);
+        foreach (var textboxDiff in textboxDiffs)
+        {
+            var blocks = new List<XElement>();
+            foreach (var innerOp in textboxDiff.Ops)
+                RenderBlockOp(innerOp, state, blocks);
+            if (blocks.Count == 0)
+                return false;
+            rendered.Add(blocks);
+        }
+
+        for (int i = 0; i < boxes.Count; i++)
+            boxes[i].ReplaceNodes(rendered[i]);
+        return true;
     }
 
     /// <summary>

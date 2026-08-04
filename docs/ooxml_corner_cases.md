@@ -1071,11 +1071,25 @@ The consequence is worth stating plainly: the difference inside the box is not t
 carries the revised text and neither accept nor reject alters it. Any uncompared difference is
 one-sided in exactly this way.
 
+### The two engines resolve finding 2 differently — both avoid the body-flow revision
+
+| | shape | box change | round trip |
+|---|---|---|---|
+| Word | kept | not reported | n/a |
+| `WmlComparer` | kept, Choice only (fallback dropped) | **not tracked** — redline carries the revised text | one-sided: accept ≡ reject inside the box |
+| `DocxDiff` | kept, both `mc:AlternateContent` branches | tracked as `w:ins`/`w:del` **inside** the `w:txbxContent` | full: accept ≡ right, reject ≡ left |
+
+`WmlComparer` compares a shape as one indivisible atom, so its only options were a whole-shape del/ins or
+no comparison; it takes the latter, matching Word at the cost of reversibility. `DocxDiff` models a
+textbox's inner blocks, so it can do strictly better — the body flow shows no change (as Word) while the
+edit stays reversible. Neither engine emits the del/ins pair in the main text that both once did.
+
 ### Relevant code
 
 `Docxodus/WmlComparer.cs` — `PreProcessMarkup`, `PreserveChoiceOverEmptyFallback`, `HasShapeContent`,
-`AddSha1HashToBlockLevelContent`. Note that `DocxDiff` never had finding 1: its
-`MarkupCompatibilityNormalizer` keeps a canonical 2010 `wps` Choice wrapped instead of flattening it.
+`AddSha1HashToBlockLevelContent`. `Docxodus/Ir/Diff/IrMarkupRenderer.cs` — `RenderModifyBlock`,
+`RenderTextboxInteriors`. Note that `DocxDiff` never had finding 1: its `MarkupCompatibilityNormalizer`
+keeps a canonical 2010 `wps` Choice wrapped instead of flattening it.
 
 ---
 

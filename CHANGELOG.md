@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **`DocxDiff` reported a textbox-interior change as a deleted-then-inserted shape in the body flow.**
+  `IrEditScriptBuilder` masks a textbox's placeholder token out of the paragraph's own diff and reports
+  the real change through nested `IrEditOp.TextboxDiffs`, but the markup renderer declined to render
+  those (`op.TextboxDiffs is null`, marked "not finely rendered in Task 3"), so every textbox-bearing
+  modified paragraph took the conservative whole-block fallback: the shape was emitted twice, once
+  wrapped in `w:del` and once in `w:ins`. For a document whose only body content is one anchored
+  textbox that read as a deletion and an insertion in the main text, where Word's own compare reports
+  no body change. `RenderTextboxInteriors` now writes each textbox diff's block ops into the
+  correspondingly-positioned `w:txbxContent`, so the change is tracked where it happened and the body
+  flow carries no revision. Bails to the previous whole-block path when the boxes and diffs cannot
+  correspond (a paragraph that gained or lost a box) or a box would render empty, so `accept ≡ right` /
+  `reject ≡ left` holds either way — simply dropping the fallback without rendering interiors made
+  reject return the right text for 8 WC textbox fixtures.
 - **`WmlComparer` lost a floating shape whose `mc:Fallback` was an empty placeholder, then reported a
   phantom body revision for it.** `PreProcessMarkup` flattens compatibility markup by opening the
   package targeting `Office2007`, so the SDK rejects every `mc:Choice` requiring a post-2007

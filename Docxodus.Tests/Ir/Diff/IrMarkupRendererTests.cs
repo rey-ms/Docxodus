@@ -2368,4 +2368,83 @@ public class IrMarkupRendererTests
         var xml = Docs.MainPartXml(doc);
         Assert.Contains("w:author=\"Eric\"", xml);
     }
+
+    // ----------------------------------------------------------------- textbox interiors
+
+    private static readonly XNamespace ANs = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+    private static WmlDocument Fixture(string relativeDir, string name) =>
+        new WmlDocument(name, File.ReadAllBytes(Path.Combine(relativeDir, name)));
+
+    /// <summary>The body's revision wrappers, split by whether they sit inside a <c>w:txbxContent</c>.</summary>
+    private static (int InFlow, int InTextbox, int Graphics) RevisionPlacement(WmlDocument doc)
+    {
+        using var ms = new MemoryStream(doc.DocumentByteArray);
+        using var wDoc = WordprocessingDocument.Open(ms, false);
+        XDocument xd;
+        using (var s = wDoc.MainDocumentPart!.GetStream(FileMode.Open, FileAccess.Read))
+            xd = XDocument.Load(s);
+        var body = xd.Root!.Element(W.body)!;
+
+        var wrappers = body.Descendants().Where(e => e.Name == W.ins || e.Name == W.del).ToList();
+        return (wrappers.Count(e => !e.Ancestors(W.txbxContent).Any()),
+                wrappers.Count(e => e.Ancestors(W.txbxContent).Any()),
+                body.Descendants(ANs + "graphic").Count());
+    }
+
+    /// <summary>The concatenated visible textbox text. Run boundaries are not asserted: a fine render splits
+    /// the edited run, so "This is textbox " + "2" is the same document text as one "This is textbox 2".</summary>
+    private static string TextboxText(WmlDocument doc)
+    {
+        using var ms = new MemoryStream(doc.DocumentByteArray);
+        using var wDoc = WordprocessingDocument.Open(ms, false);
+        XDocument xd;
+        using (var s = wDoc.MainDocumentPart!.GetStream(FileMode.Open, FileAccess.Read))
+            xd = XDocument.Load(s);
+        return string.Concat(xd.Root!.Element(W.body)!.Descendants(W.txbxContent)
+            .SelectMany(t => t.Descendants(W.t)).Select(t => t.Value));
+    }
+
+    /// <summary>
+    /// A change to a textbox's text is tracked INSIDE the box, never as a del/ins pair in the body flow.
+    /// <para>The interior diff was built but not rendered, so every textbox-bearing paragraph took the
+    /// conservative whole-block fallback: the shape was emitted twice, once wrapped in <c>w:del</c> and once in
+    /// <c>w:ins</c>, surfacing in the main text as a deleted-then-inserted shape. Word's own compare reports no
+    /// body change for this. The interior render both removes that phantom and keeps the change reversible —
+    /// dropping the fallback WITHOUT rendering interiors made reject return the right text for 8 WC fixtures.</para>
+    /// </summary>
+    [Fact]
+    public void Textbox_text_change_is_tracked_inside_the_box_not_in_the_body_flow()
+    {
+        const string dir = "../../../../TestFiles/WC/";
+        var compared = DocxDiff.Compare(
+            Fixture(dir, "WC044-Text-Box.docx"), Fixture(dir, "WC044-Text-Box-Mod.docx"));
+
+        var (inFlow, inTextbox, _) = RevisionPlacement(compared);
+        Assert.Equal(0, inFlow);
+        Assert.True(inTextbox > 0, "the textbox change must be tracked somewhere");
+    }
+
+    /// <summary>
+    /// The reproducer from the field: a document whose only body content is one anchored textbox. Pins the
+    /// whole user-visible contract at once — no body-flow revision, exactly one surviving shape, the change
+    /// tracked in the box, and both round-trip directions intact.
+    /// </summary>
+    [Fact]
+    public void Anchored_textbox_only_document_reports_no_body_change_and_round_trips()
+    {
+        const string dir = "../../../../TestFiles/WCFallback/";
+        var left = Fixture(dir, "Textbox-Empty-Fallback.docx");
+        var right = Fixture(dir, "Textbox-Empty-Fallback-Mod.docx");
+
+        var compared = DocxDiff.Compare(left, right);
+
+        var (inFlow, inTextbox, graphics) = RevisionPlacement(compared);
+        Assert.Equal(0, inFlow);
+        Assert.True(inTextbox > 0);
+        Assert.Equal(1, graphics);
+
+        Assert.Equal("This is textbox 2", TextboxText(RevisionProcessor.AcceptRevisions(compared)));
+        Assert.Equal("This is textbox 1", TextboxText(RevisionProcessor.RejectRevisions(compared)));
+    }
 }
